@@ -1,0 +1,23 @@
+# SHA-pinned actions and images go stale silently; Dependabot reads the version comment behind the pin.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    cooldown:
+      default-days: 3
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "ci"
+    groups:
+      actions:
+        patterns: ["*"]
+  # actionlint (tools/) and the grype version of the weekly rebuild check (root).
+  - package-ecosystem: docker
+    directories: ["/", "/tools"]
+    cooldown:
+      default-days: 3
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "ci"

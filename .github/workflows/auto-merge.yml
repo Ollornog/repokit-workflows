@@ -1,0 +1,1615 @@
+# Auto-merge for Dependabot PRs, release and pin PRs of the app, and docs PRs — a reusable workflow.
+#
+# Called from a thin wrapper in each repository (`.github/workflows/dependabot-auto-merge.yml`, written by repokit).
+# The wrapper keeps what cannot be passed in: the triggers (`workflow_run` of the required workflows, `pull_request`
+# ready_for_review, the six-hour schedule "41 */6 * * *", an optional weekly rebuild schedule, `workflow_dispatch`),
+# the `permissions` and the `concurrency` group. Everything else is decided here. The rules are described in
+# docs/auto-merge.md; the shell helpers between the `>>> helpers` and `<<< helpers` marks are tested in
+# tests/test_helpers.py.
+#
+# THE RULE: what the required checks verify merges by itself, majors included. A comment on the PR (and a lying PR)
+# is the only signal, and only when something breaks or nothing verifies the update.
+#
+# Context: in a called workflow `github.*` (event, repository, workflow_ref, ref) belongs to the CALLER; `job.workflow_*`
+# names this file. Secrets come only as declared below (no `secrets: inherit`).
+#
+# Jobs: `collect` (schedule, read only) lists the heads of open PRs, `dispatch` (actions: write) only runs
+# `gh workflow run` per head, `decide` reads only (API, no checkout, no PR code), `act` holds the write permissions and
+# only runs `gh pr merge`, `gh pr update-branch`, the merge and ref endpoints, `gh workflow run`, `gh pr comment`,
+# `gh pr ready`, `gh pr close` and the label call. `confirm-merged` reads, `delete-branch` only deletes one branch.
+# `rebuild-check` reads, `rebuild-dispatch` only runs `gh workflow run`. Rule: a job with write permission holds no logic.
+name: auto-merge
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: "Runner label for every job: ubuntu-latest (public repositories) or self-hosted (private)"
+        type: string
+        default: ubuntu-latest
+      required_workflows:
+        description: "Workflow files (space separated) whose green run for the exact head counts as verification"
+        type: string
+        required: true
+      auto_ecosystems:
+        description: "Dependabot ecosystems (branch names, e.g. github_actions pip) that a required check verifies"
+        type: string
+        required: true
+      post_merge_workflows:
+        description: "Workflow files a push to the default branch starts; dispatched after a merge without the app"
+        type: string
+        default: ""
+      post_merge_verified:
+        description: "Actions verified only after the merge, by a post-merge workflow on the default branch"
+        type: string
+        default: ""
+      docs_pr:
+        description: "off: no docs fast lane (branches docs/<topic> and backlog)"
+        type: string
+        default: ""
+      docs_language:
+        description: "de: the language rule of the docs fast lane accepts German root READMEs, CHANGELOGs and docs/"
+        type: string
+        default: ""
+      app_pr:
+        description: "release (release PRs of the app) or pin (pin PRs of the app in a fleet repository)"
+        type: string
+        default: ""
+      release_files:
+        description: "Files a release PR may change (space separated)"
+        type: string
+        default: ""
+      image_paths:
+        description: "Paths (file, folder/ or pattern) whose Dependabot update dispatches release.yml (vorbereiten)"
+        type: string
+        default: ""
+      pin_prefix:
+        description: "Image prefix of the pin lines a pin PR may change"
+        type: string
+        default: ""
+      pin_attachments:
+        description: "Release attachments a pin PR may carry: <owner/repo>=<folder>:<file|*> (space separated)"
+        type: string
+        default: ""
+      pin_lines:
+        description: "Inventory pins a pin PR may change: <file>=<key> (space separated)"
+        type: string
+        default: ""
+      pin_fragments:
+        description: "Folder in which a pin PR may add a <name>.md changelog fragment"
+        type: string
+        default: ""
+      app_client_id:
+        description: "Client ID of the GitHub App (pass vars.AUTOMERGE_APP_CLIENT_ID); empty = without the app"
+        type: string
+        default: ""
+      app_login:
+        description: "Login of the GitHub App whose release and pin PRs are accepted"
+        type: string
+        default: "ollornog-auto-merge[bot]"
+      weekly_rebuild:
+        description: "off: no weekly rebuild check (pass vars.WEEKLY_REBUILD)"
+        type: string
+        default: ""
+      head_sha:
+        description: "Head (SHA) of an open PR to check again (workflow_dispatch input of the wrapper)"
+        type: string
+        default: ""
+      rebuild:
+        description: "Weekly rebuild check now (workflow_dispatch input of the wrapper)"
+        type: boolean
+        default: false
+    secrets:
+      AUTOMERGE_APP_KEY:
+        description: "Private key of the GitHub App; without it the workflow merges with the workflow token"
+        required: false
+
+permissions: {}
+
+jobs:
+  collect:
+    # Scheduled run only: the heads of the open Dependabot, app and docs PRs of this repository. Read only.
+    if: github.event_name == 'schedule' && github.event.schedule == '41 */6 * * *'
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      heads: ${{ steps.read.outputs.heads }}
+      file: ${{ steps.read.outputs.file }}
+    steps:
+      - name: Read open Dependabot, app and docs PRs
+        id: read
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          # The caller's workflow file: the dispatch below starts the wrapper, not this file.
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          APP_LOGIN: ${{ inputs.app_login }}
+        run: |
+          set -euo pipefail
+          FILE="${WORKFLOW_REF%%@*}"; FILE="${FILE##*/}"
+          [[ "$FILE" =~ ^[A-Za-z0-9._-]+\.ya?ml$ ]] || { echo "workflow file not readable: $FILE" >&2; exit 1; }
+          HEADS="$(gh api "repos/$REPO/pulls?state=open&per_page=100" --paginate \
+            -q '.[] | select(.head.repo.full_name == .base.repo.full_name and (.user.login == "dependabot[bot]"
+              or (.user.login == env.APP_LOGIN and (.head.ref | test("^(release|pin)/")))
+              or (.head.ref | test("^(doku/.+|docs/.+|backlog)$"))) and (.draft | not)) | .head.sha')"
+          # Only 40 hex SHAs enter the matrix; an empty list skips `dispatch`.
+          JSON="$(printf '%s\n' "$HEADS" | jq -Rnc '[inputs | select(test("^[0-9a-f]{40}$"))]')"
+          echo "heads: $JSON"
+          { echo "heads=$JSON"; echo "file=$FILE"; } >>"$GITHUB_OUTPUT"
+      - name: Load at failure
+        if: failure()
+        run: |
+          # >>> load note
+          fields=()
+          fields+=("runner=${RUNNER_NAME:-?}" "host=$(uname -n 2>/dev/null || echo '?')")
+          cpus=""
+          if read -r cpuset 2>/dev/null < /sys/fs/cgroup/cpuset.cpus.effective && [ -n "$cpuset" ]; then
+            cpus="$(awk -v s="$cpuset" 'BEGIN { n = split(s, t, ","); for (i = 1; i <= n; i++) c += (split(t[i], r, "-") == 2) ? r[2] - r[1] + 1 : 1; print c }')"
+          fi
+          [ -n "$cpus" ] || cpus="$(grep -c '^processor' /proc/cpuinfo 2>/dev/null)" || cpus='?'
+          cores_field="cores=$cpus"
+          [ -n "${CI_KERNE:-}" ] && cores_field+=" ci_cores=$CI_KERNE"
+          if read -r q p 2>/dev/null < /sys/fs/cgroup/cpu.max && [ "$q" != max ] && [ "${p:-0}" -gt 0 ] 2>/dev/null; then
+            cores_field+=" cpu_quota=$(awk -v q="$q" -v p="$p" 'BEGIN { printf "%.1f", q / p }')"
+          fi
+          fields+=("$cores_field")
+          if read -r l1 l5 l15 _ 2>/dev/null < /proc/loadavg; then fields+=("loadavg=$l1/$l5/$l15"); fi
+          for art in cpu memory io; do
+            z="$(grep -m1 '^some' "/proc/pressure/$art" 2>/dev/null)" || continue
+            a10="${z#*avg10=}"; a10="${a10%% *}"; a60="${z#*avg60=}"; a60="${a60%% *}"
+            fields+=("psi_${art/memory/mem}=$a10/$a60")
+          done
+          mem="$(awk '/^MemAvailable:/ { a = $2 } /^MemTotal:/ { t = $2 } END { if (a && t) printf "%d/%d", a / 1024, t / 1024 }' /proc/meminfo 2>/dev/null)"
+          [ -n "$mem" ] && fields+=("mem_free=${mem}MiB")
+          if [ -n "${GITHUB_EVENT_PATH:-}" ] && start="$(stat -c %Y "$GITHUB_EVENT_PATH" 2>/dev/null)"; then
+            d=$(( $(date +%s) - start )); fields+=("job=$((d / 60))m$((d % 60))s")
+          fi
+          line="load-at-failure: $(printf '%s · ' "${fields[@]}")"; line="${line% · }"
+          echo "$line"
+          echo "::notice title=load-at-failure::$line"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && ! { printf -- '- %s\n' "$line" >> "$GITHUB_STEP_SUMMARY"; } 2>/dev/null; then
+            echo "job summary not writable — the line is in the log and the annotation"
+          fi
+          exit 0
+          # <<< load note
+
+  dispatch:
+    # One run per head via `workflow_dispatch` (starts with the workflow token too). Holds `actions: write` and runs
+    # ONLY `gh workflow run`; head and file come checked from `collect`, as environment, never in the script text.
+    needs: collect
+    if: needs.collect.outputs.heads != '' && needs.collect.outputs.heads != '[]'
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    strategy:
+      fail-fast: false
+      matrix:
+        sha: ${{ fromJSON(needs.collect.outputs.heads) }}
+    steps:
+      - name: Check the head again
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          FILE: ${{ needs.collect.outputs.file }}
+          SHA: ${{ matrix.sha }}
+        run: |
+          gh workflow run "$FILE" --repo "$REPO" --ref "$GITHUB_REF_NAME" -f head_sha="$SHA"
+
+  decide:
+    # Only runs from a PR of the OWN repository on a Dependabot, app or docs branch, or a dispatched head. Branch name,
+    # commit message and input can be forged, so everything is checked again per API below.
+    if: >
+      (github.event_name == 'workflow_dispatch' && !inputs.rebuild) || (
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository) || (
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      (startsWith(github.event.workflow_run.head_branch, 'dependabot/') ||
+      startsWith(github.event.workflow_run.head_branch, 'release/') ||
+      startsWith(github.event.workflow_run.head_branch, 'pin/') ||
+      startsWith(github.event.workflow_run.head_branch, 'doku/') ||
+      startsWith(github.event.workflow_run.head_branch, 'docs/') ||
+      github.event.workflow_run.head_branch == 'backlog'))
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 15
+    env:
+      WITH_APP: ${{ secrets.AUTOMERGE_APP_KEY != '' && inputs.app_client_id != '' }}
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+      actions: read
+    outputs:
+      action: ${{ steps.check.outputs.action }}
+      reason: ${{ steps.check.outputs.reason }}
+      pr: ${{ steps.check.outputs.pr }}
+      sha: ${{ steps.check.outputs.sha }}
+      follow_up: ${{ steps.check.outputs.follow_up }}
+      version: ${{ steps.check.outputs.version }}
+      merge_way: ${{ steps.check.outputs.merge_way }}
+      base: ${{ steps.check.outputs.base }}
+      branch: ${{ steps.check.outputs.branch }}
+      superseded: ${{ steps.check.outputs.superseded }}
+    steps:
+      # Source repository of a pin PR: only its name, for the read token below. The check derives it again from the PR;
+      # a wrong name here only means an unreadable changelog, and that holds the PR.
+      - name: Source repository of a pin PR
+        id: source
+        if: >
+          env.WITH_APP == 'true' && (github.event_name != 'workflow_run' ||
+          startsWith(github.event.workflow_run.head_branch, 'pin/'))
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha || github.event.pull_request.head.sha || inputs.head_sha }}
+        run: |
+          set -euo pipefail
+          NAME=""
+          if [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] \
+             && REF="$(gh api "repos/$REPO/commits/$HEAD_SHA/pulls" -q '.[0].head.ref // ""')" \
+             && [[ "$REF" =~ ^pin/([a-z0-9._-]+)$ ]]; then
+            NAME="${BASH_REMATCH[1]}"
+            if [[ "$NAME" =~ ^(.+)-(v[0-9][A-Za-z0-9._-]*|main-[0-9a-f]+)$ ]]; then NAME="${BASH_REMATCH[1]}"; fi
+          fi
+          echo "source repository: ${NAME:-none}"
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+      # Read token for the source repository: contents read, only that repository. If it fails (app not installed
+      # there), the check reads with the workflow token; a private repository then stays unreadable, and the PR is held.
+      - name: App token to read the source repository
+        id: source-token
+        if: steps.source.outputs.name != ''
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc  # v3.4.0
+        with:
+          client-id: ${{ inputs.app_client_id }}
+          private-key: ${{ secrets.AUTOMERGE_APP_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.source.outputs.name }}
+          permission-contents: read
+      - name: Check origin, verification and required workflows
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SOURCE_TOKEN: ${{ steps.source-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha || github.event.pull_request.head.sha || inputs.head_sha }}
+          APP_LOGIN: ${{ inputs.app_login }}
+          # This file's own repository: a Dependabot PR that bumps it is never merged here (the bump is accompanied).
+          WORKFLOWS_REPO: ${{ job.workflow_repository }}
+          REQUIRED_WORKFLOWS: ${{ inputs.required_workflows }}
+          AUTO_ECOSYSTEMS: ${{ inputs.auto_ecosystems }}
+          POST_MERGE_VERIFIED: ${{ inputs.post_merge_verified }}
+          DOCS_PR: ${{ inputs.docs_pr }}
+          DOCS_LANGUAGE: ${{ inputs.docs_language }}
+          APP_PR: ${{ inputs.app_pr }}
+          RELEASE_FILES: ${{ inputs.release_files }}
+          IMAGE_PATHS: ${{ inputs.image_paths }}
+          PIN_PREFIX: ${{ inputs.pin_prefix }}
+          PIN_ATTACHMENTS: ${{ inputs.pin_attachments }}
+          PIN_LINES: ${{ inputs.pin_lines }}
+          PIN_FRAGMENTS: ${{ inputs.pin_fragments }}
+        run: |
+          set -euo pipefail
+          emit() {
+            { echo "action=$1"; echo "reason=$2"; echo "pr=${PR:-}"; echo "sha=$HEAD_SHA"
+              echo "follow_up=${FOLLOW_UP:-}"; echo "version=${VERSION:-}"; echo "merge_way=${MERGE_WAY:-squash}"
+              echo "base=${BASE_OK:-}"; echo "branch=${BRANCH_OK:-}"; echo "superseded=${SUPERSEDED:-}"; } >> "$GITHUB_OUTPUT"
+            echo "$1${2:+: $2}"
+          }
+          # >>> helpers (plain bash without API, tested in tests/test_helpers.py)
+          # The inputs are lists of names; a value outside these forms is a wrong wrapper, not a reason to guess.
+          valid_inputs() {
+            local w
+            for w in $REQUIRED_WORKFLOWS; do [[ "$w" =~ ^[A-Za-z0-9._-]+\.ya?ml$ ]] || { echo "required_workflows: $w"; return 1; }; done
+            [ -n "$REQUIRED_WORKFLOWS" ] || { echo "required_workflows is empty"; return 1; }
+            case "${DOCS_PR:-}" in ""|off) ;; *) echo "docs_pr: only off"; return 1 ;; esac
+            case "${DOCS_LANGUAGE:-}" in ""|de) ;; *) echo "docs_language: only de"; return 1 ;; esac
+            case "${APP_PR:-}" in ""|release|pin) ;; *) echo "app_pr: only release or pin"; return 1 ;; esac
+            return 0
+          }
+          # What to do with a red head? $1 = commits behind the base, $2 = WITH_APP. Output: update | by_hand | comment.
+          red_action() {
+            if [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -gt 0 ]; then
+              if [ "$2" = "true" ]; then echo update; else echo by_hand; fi
+            else
+              echo comment
+            fi
+          }
+          # Ecosystem in dependabot.yml -> name in the branch (dependabot/<name>/...).
+          ecosystem_branch() {
+            case "$1" in
+              npm) echo npm_and_yarn ;; github-actions) echo github_actions ;; gomod) echo go_modules ;;
+              docker-compose) echo docker_compose ;; *) echo "${1//-/_}" ;;
+            esac
+          }
+          # Directory -> part of the branch name: no leading slash, ".github" becomes "dot-github".
+          directory_branch() {
+            local d="${1#/}" out="" part
+            local -a parts
+            IFS=/ read -ra parts <<<"$d"
+            for part in "${parts[@]}"; do
+              [ -n "$part" ] || continue
+              [[ "$part" == .* ]] && part="dot-${part#.}"
+              out+="${out:+/}$part"
+            done
+            echo "$out"
+          }
+          # Orphaned? $1 = branch, stdin = entries "<ecosystem> directory|directories <dir>" of the base.
+          # Exit 0 only if NO entry can have created the branch. In doubt responsible (exit 1): unknown ecosystem, a
+          # pattern in the directory, or root/several directories with package names containing "/".
+          # Empty input means "no entry" here; the caller only calls with a dependabot.yml that was read.
+          orphaned() {
+            local branch="$1" rest eco e kind d n
+            rest="${branch#dependabot/}"; eco="${rest%%/*}"; rest="${rest#*/}"
+            case "$eco" in
+              npm_and_yarn|github_actions|go_modules|docker_compose|pip|uv|composer|docker|cargo|bundler) ;;
+              *) return 1 ;;
+            esac
+            while read -r e kind d; do
+              if [ -z "$e" ] || [ "$(ecosystem_branch "$e")" != "$eco" ]; then continue; fi
+              [[ "$d" == *[*?]* ]] && return 1
+              n="$(directory_branch "$d")"
+              if [ -z "$n" ] || [ "$kind" = directories ]; then
+                # Root or a group over several directories: the branch names no directory then. Safe to tell only for
+                # package names without a slash; otherwise the entry counts as responsible.
+                case "$eco" in pip|uv|cargo|bundler) ;; *) return 1 ;; esac
+                [[ "$rest" == */* ]] || return 1
+              fi
+              [ -n "$n" ] && [[ "$rest" == "$n/"* ]] && return 1
+            done
+            return 0
+          }
+          # Does Dependabot say itself that it gave the PR up? stdin = its comments.
+          dependabot_gave_up() {
+            grep -qiE 'entry that created this PR has been deleted|please close the PR|no longer needed'
+          }
+          # Stacked pin PR: the open PR whose head is one of this PR's commits below its own head. stdin = open PRs
+          # "<number> <head sha> <draft>", $1 = this PR's number, then this PR's commits (oldest first, the head last).
+          # Output: that PR's line; nothing if there is none.
+          stacked_below() {
+            local nr="$1" n sha rest c
+            shift
+            [ "$#" -ge 2 ] || return 0
+            local below=("${@:1:$#-1}")
+            while read -r n sha rest; do
+              if [ -z "$n" ] || [ "$n" = "$nr" ]; then continue; fi
+              for c in "${below[@]}"; do
+                if [ "$c" = "$sha" ]; then echo "$n $sha $rest"; return 0; fi
+              done
+            done
+            return 0
+          }
+          # Does a stacked pin PR wait for the PR below? $1 = draft flag of the PR below, $2 = age of its head in
+          # seconds, $3 = its required workflows (running | red | green). Output: "wait", or "over <reason>".
+          stacked_verdict() {
+            if [ "$1" != false ]; then echo "over it is a draft"; return 0; fi
+            if ! [[ "$2" =~ ^[0-9]+$ ]] || [ "$2" -ge 21600 ]; then echo "over its head is older than 6 h"; return 0; fi
+            if [ "$3" = red ]; then echo "over a required workflow is red"; return 0; fi
+            echo wait
+          }
+          # Kind of PR? $1 = author, $2 = branch, $3 = APP_PR, $4 = DOCS_PR.
+          # Output: dependabot | release | pin | docs | nothing (then this workflow has no case).
+          pr_kind() {
+            if [ "$1" = "dependabot[bot]" ]; then echo dependabot; return 0; fi
+            # Docs fast lane: branch docs/<topic>, doku/<topic> or backlog, not from Dependabot or the app.
+            if [ "${4:-}" != off ] && [ "$1" != "$APP_LOGIN" ] && [[ "$2" =~ ^((doku|docs)/[A-Za-z0-9._/-]+|backlog)$ ]]; then
+              echo docs; return 0
+            fi
+            [ "$1" = "$APP_LOGIN" ] || return 0
+            case "$3" in
+              release)
+                if [[ "$2" =~ ^release/v([0-9]+\.[0-9]+\.[0-9]+|20[0-9]{2}\.[01][0-9]\.[0-3][0-9](\.[0-9]+)?)$ ]]; then
+                  echo release
+                fi ;;
+              pin) if [[ "$2" =~ ^pin/[A-Za-z0-9._-]+$ ]]; then echo pin; fi ;;
+            esac
+            return 0
+          }
+          # Does a PR touch the image? stdin = changed files, $@ = IMAGE_PATHS (file, folder ending in "/", or a
+          # pattern like "requirements*.txt"). Exit 0 = yes.
+          touches_image() {
+            local f p
+            while IFS= read -r f; do
+              [ -n "$f" ] || continue
+              for p in "$@"; do
+                # shellcheck disable=SC2053  # a pattern on the right, on purpose
+                if [[ "$f" == $p ]] || { [[ "$p" == */ ]] && [[ "$f" == "$p"* ]]; }; then return 0; fi
+              done
+            done
+            return 1
+          }
+          # Only these files? stdin = changed files, $@ = allowed files (exact). No entry means no.
+          only_files() {
+            local f n=0
+            while IFS= read -r f; do
+              [ -n "$f" ] || continue
+              n=$((n + 1))
+              case " $* " in *" $f "*) ;; *) return 1 ;; esac
+            done
+            [ "$n" -gt 0 ]
+          }
+          # Only pin lines? stdin = the patches of all files, $1 = PIN_PREFIX. Every changed line is
+          # `image: <prefix><name>:<tag>@sha256:<64 hex>`, and exactly the images that are added are removed.
+          only_pin_lines() {
+            local z minus="" plus="" n=0 p="${1//./\\.}"
+            local re="^[-+][[:space:]]+image:[[:space:]]+(${p}[a-z0-9._-]+):[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}[[:space:]]*$"
+            [ -n "$1" ] || return 1
+            while IFS= read -r z; do
+              case "$z" in "@@"*|" "*|"\ No newline"*) continue ;; esac
+              [[ "$z" =~ $re ]] || return 1
+              n=$((n + 1))
+              if [ "${z:0:1}" = "-" ]; then minus+="${BASH_REMATCH[1]}"$'\n'; else plus+="${BASH_REMATCH[1]}"$'\n'; fi
+            done
+            [ "$n" -gt 0 ] && [ "$(sort <<<"$minus")" = "$(sort <<<"$plus")" ]
+          }
+          # Inventory pin lines. stdin = one line per file outside <folder>/<name>/compose.yaml:
+          # "<status>\x1f<file>\x1f<patch base64>"; $1 = PIN_FRAGMENTS (folder or empty), further = PIN_LINES entries
+          # "<file>=<key>". Output: "pin <file>" per accepted file, "rest <status> <file>" per file it does not allow.
+          # Accepted: a modified file of PIN_LINES whose every changed line is `<key>: <40 hex>` with a key listed for that
+          # file, each key removed exactly once and added exactly once; then also an added `<PIN_FRAGMENTS>/<name>.md`.
+          # Exit 2: an entry is not <file>=<key>.
+          inventory_pins() {
+            local frag="${1%/}" e file key status f p64 z k n ok pins=0 out="" frags="" re fre
+            local -A keys=() minus=() plus=()
+            shift
+            fre="^${frag//./\\.}/[A-Za-z0-9][A-Za-z0-9._-]*\\.md$"
+            for e in "$@"; do
+              file="${e%%=*}"; key="${e#*=}"
+              { [[ "$e" == *=* && "$file" =~ ^[A-Za-z0-9_][A-Za-z0-9._/-]*$ && "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] \
+                && [[ "$file" != *..* ]]; } || return 2
+              keys["$file"]+="$key "
+            done
+            while IFS=$'\x1f' read -r status f p64; do
+              [ -n "$f" ] || continue
+              if [ -n "$frag" ] && [ "$status" = added ] && [[ "$f" =~ $fre ]]; then
+                frags+="$status $f"$'\n'; continue
+              fi
+              ok=0
+              if [ "$status" = modified ] && [ -n "${keys[$f]:-}" ] && [ -n "$p64" ]; then
+                ok=1; n=0; minus=(); plus=()
+                while IFS= read -r z; do
+                  case "$z" in "@@"*|" "*|"\ No newline"*|"") continue ;; esac
+                  re='^([-+])([A-Za-z_][A-Za-z0-9_]*):[[:space:]]+[0-9a-f]{40}[[:space:]]*$'
+                  if ! [[ "$z" =~ $re ]] || [[ " ${keys[$f]}" != *" ${BASH_REMATCH[2]} "* ]]; then ok=0; break; fi
+                  k="${BASH_REMATCH[2]}"; n=$((n + 1))
+                  if [ "${BASH_REMATCH[1]}" = "-" ]; then minus[$k]=$(( ${minus[$k]:-0} + 1 )); else plus[$k]=$(( ${plus[$k]:-0} + 1 )); fi
+                done < <(base64 -d <<<"$p64")
+                [ "$n" -gt 0 ] || ok=0
+                for k in "${!minus[@]}" "${!plus[@]}"; do
+                  [ "${minus[$k]:-0}" = 1 ] && [ "${plus[$k]:-0}" = 1 ] || ok=0
+                done
+              fi
+              if [ "$ok" = 1 ]; then out+="pin $f"$'\n'; pins=$((pins + 1)); else out+="rest $status $f"$'\n'; fi
+            done
+            # A fragment only rides along with an accepted pin line, never alone.
+            while IFS= read -r z; do
+              [ -n "$z" ] || continue
+              if [ "$pins" -gt 0 ]; then out+="pin ${z#* }"$'\n'; else out+="rest $z"$'\n'; fi
+            done <<<"$frags"
+            printf '%s' "$out"
+          }
+          # Old and new tag per image of a pin PR: stdin = the patches of the compose files (pin lines checked by
+          # only_pin_lines). Output "<old> <new>" per pair, sorted, no duplicates.
+          pin_tags() {
+            local z a x y re='^([-+])[[:space:]]+image:[[:space:]]+([^[:space:]]+):([A-Za-z0-9._-]+)@sha256:[0-9a-f]{64}[[:space:]]*$'
+            local -A old=() new=()
+            while IFS= read -r z; do
+              [[ "$z" =~ $re ]] || continue
+              if [ "${BASH_REMATCH[1]}" = "-" ]; then old["${BASH_REMATCH[2]}"]+="${BASH_REMATCH[3]} "
+              else new["${BASH_REMATCH[2]}"]+="${BASH_REMATCH[3]} "; fi
+            done
+            for a in "${!new[@]}"; do
+              for x in ${old[$a]:-}; do for y in ${new[$a]}; do echo "$x $y"; done; done
+            done | sort -u
+          }
+          # Form of a tag: semver (v1.2.3), date (vYYYY.MM.DD[.n]), main (main-<sha>, one image per commit), else
+          # unknown. The date first: v2026.11.21 would also read as semver.
+          tag_kind() {
+            if [[ "$1" =~ ^v20[0-9]{2}\.[01][0-9]\.[0-3][0-9](\.[0-9]+)?$ ]]; then echo date
+            elif [[ "$1" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo semver
+            elif [[ "$1" =~ ^main-[0-9a-f]{7,40}$ ]]; then echo main
+            else echo unknown; fi
+          }
+          # Does the step from $1 to $2 (both semver) break? Only when the major differs (also 0.x -> 1.0). A 0.x minor
+          # alone does not: the changelog has to declare the break. Output: the reason.
+          semver_break() {
+            local a1 b1
+            IFS=. read -r a1 _ <<<"${1#v}"
+            IFS=. read -r b1 _ <<<"${2#v}"
+            if [ "$((10#$a1))" -ne "$((10#$b1))" ]; then echo "major step"; return 0; fi
+            return 1
+          }
+          # Name of the source repository of a pin branch: pin/<name> or pin/<name>-<tag>. $1 = branch, $2 = new tag.
+          pin_source() {
+            local rest="${1#pin/}"
+            if [[ "$rest" == *"-$2" ]]; then rest="${rest%"-$2"}"; fi
+            echo "$rest"
+          }
+          # Lines that file $2 adds to file $1, as `diff` sees them. Exit 0 for "differ" and "equal" alike, anything
+          # else (a missing file) is an error.
+          added_lines() {
+            local rc=0
+            diff --old-line-format= --unchanged-line-format= --new-line-format='%L' -- "$1" "$2" || rc=$?
+            [ "$rc" -le 1 ]
+          }
+          # Does the release declare a break? stdin = the added lines. A heading whose category (its first word) is
+          # Breaking, Removed, Entfernt, Incompatible/Inkompatibel or a migration note, or a line with a migration mark or
+          # the capitals BREAKING anywhere. Output: the first such line (printable, at most 160 characters, no @ — it goes
+          # into a comment).
+          changelog_break() {
+            local z k
+            local head='^#{2,6}[[:space:]]+[*_]*(breaking|removed|entfernt|incompatib|inkompatib|migration|migrating|upgrading|upgrade-hinweis|upgrade notes?([^[:alnum:]]|$)|migrationshinweis)'
+            local mark='upgrading from|upgrade-hinweis|migrationshinweis|migration guide|breaking change|breaking release|\*\*breaking'
+            while IFS= read -r z; do
+              k="${z,,}"
+              if [[ "$k" =~ $head ]] || [[ "$k" =~ $mark ]] || [[ "$z" == *BREAKING* ]]; then
+                z="${z//[^[:print:]]/}"; z="${z//@/ }"; echo "${z:0:160}"; return 0
+              fi
+            done
+            return 1
+          }
+          # Release attachments: source and tag of a pin branch. $1 = branch, further = PIN_ATTACHMENTS.
+          # Output "<owner/repo> <tag>" of the entry whose repository name (lower case) makes the branch pin/<name>-<tag>;
+          # nothing if none fits; exit 1 if two different repositories fit (no statement).
+          attachment_source() {
+            local branch="$1" e src name tag out=""
+            shift
+            for e in "$@"; do
+              src="${e%%=*}"; name="${src##*/}"; name="${name,,}"
+              [[ "$src" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || return 1
+              [[ "$branch" == "pin/$name-"* ]] || continue
+              tag="${branch#"pin/$name-"}"
+              [[ "$tag" =~ ^v[A-Za-z0-9._-]+$ ]] || continue
+              if [ -n "$out" ] && [ "$out" != "$src $tag" ]; then return 1; fi
+              out="$src $tag"
+            done
+            [ -z "$out" ] || echo "$out"
+          }
+          # Expected attachments: "<path> <sha256>" per file. $1 = SHA256SUMS of the release (file), $2 = source repository,
+          # further = PIN_ATTACHMENTS. `*` = every file of the SHA256SUMS and the file itself. Exit 1: SHA256SUMS not
+          # readable, a named file missing in it, or an entry is not <owner/repo>=<folder>:<file|*>.
+          attachment_expected() {
+            local sums="$1" source="$2" e folder file h n z itself out=""
+            local re_sum='^([0-9a-f]{64}) [ *]([A-Za-z0-9._-]+)$'
+            local re_entry='^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+=([A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*):([*]|[A-Za-z0-9._-]+)$'
+            local -A expected=()
+            shift 2
+            while IFS= read -r z; do
+              [ -n "$z" ] || continue
+              [[ "$z" =~ $re_sum ]] || return 1
+              n="${BASH_REMATCH[2]}"
+              [ "$n" != SHA256SUMS ] && [ -z "${expected[$n]:-}" ] || return 1
+              expected[$n]="${BASH_REMATCH[1]}"
+            done < "$sums"
+            [ "${#expected[@]}" -gt 0 ] || return 1
+            itself="$(sha256sum < "$sums")"; itself="${itself%% *}"
+            for e in "$@"; do
+              [[ "$e" =~ $re_entry ]] || return 1
+              folder="${BASH_REMATCH[1]}"; file="${BASH_REMATCH[3]}"
+              [ "${e%%=*}" = "$source" ] || continue
+              if [ "$file" = "*" ]; then
+                for n in "${!expected[@]}"; do out+="$folder/$n ${expected[$n]}"$'\n'; done
+                out+="$folder/SHA256SUMS $itself"$'\n'
+              elif [ "$file" = SHA256SUMS ]; then
+                out+="$folder/SHA256SUMS $itself"$'\n'
+              else
+                h="${expected[$file]:-}"
+                [ -n "$h" ] || return 1
+                out+="$folder/$file $h"$'\n'
+              fi
+            done
+            printf '%s' "$out" | sort -u
+          }
+          # Attachments in order? stdin = "<status> <path>" of every changed file outside the compose files, $1 = expected
+          # ("<path> <sha256>"), $2 = actual at the head ("<path> <sha256|->"). Exit 0 only if every changed file is
+          # expected and added or modified, and every expected file carries its hash at the head. Output: the first reason.
+          attachments_ok() {
+            local st p h actual n=0
+            local -A expected=() actuals=()
+            while read -r p h; do if [ -n "$p" ]; then expected[$p]="$h"; fi; done < "$1"
+            while read -r p h; do if [ -n "$p" ]; then actuals[$p]="$h"; fi; done < "$2"
+            [ "${#expected[@]}" -gt 0 ] || { echo "no expected state of the attachments"; return 1; }
+            while read -r st p; do
+              [ -n "$st" ] || continue
+              n=$((n + 1))
+              [ -n "${expected[$p]:-}" ] || { echo "$p is no release attachment from PIN_ATTACHMENTS"; return 1; }
+              case "$st" in added|modified) ;; *) echo "$p: $st (only add or modify)"; return 1 ;; esac
+            done
+            for p in $(printf '%s\n' "${!expected[@]}" | sort); do
+              actual="${actuals[$p]:--}"
+              [ "$actual" = "${expected[$p]}" ] || { echo "$p does not match the SHA256SUMS of the release"; return 1; }
+            done
+            echo "$n attachments changed, ${#expected[@]} checked"
+          }
+          # Docs path? Narrow: README*/CHANGELOG* in the root, docs/**.md, backlog/**.md, i18n/**.md — no blank or control
+          # character.
+          docs_path() {
+            [[ "$1" =~ ^(README|CHANGELOG)(\.[a-z]{2})?\.md$ ]] || [[ "$1" =~ ^(docs|backlog|i18n)/[^[:space:][:cntrl:]]+\.md$ ]]
+          }
+          # Only docs? stdin = "<status>\x1f<file>\x1f<old name>" per changed file (the old name only on a rename).
+          # Exit 0 if every file and every old name is a docs path; else output the first other one. No entry means no.
+          only_docs() {
+            local st f old n=0
+            while IFS=$'\x1f' read -r st f old; do
+              [ -n "$f" ] || continue
+              n=$((n + 1))
+              docs_path "$f" || { echo "$f"; return 1; }
+              if [ -n "$old" ] && ! docs_path "$old"; then echo "$old (renamed to $f)"; return 1; fi
+            done
+            [ "$n" -gt 0 ] || { echo "no changed file"; return 1; }
+          }
+          # A translation (the German version may be German)? $1 = file.
+          is_translation() {
+            [[ "$1" =~ \.de\.md$ ]] || [[ "$1" =~ (^|/)de/ ]]
+          }
+          # May this file be German? $1 = file, $2 = DOCS_LANGUAGE. A translation always; with exactly "de" also the
+          # repository's docs (root README/CHANGELOG, docs/) — never the backlog.
+          language_free() {
+            is_translation "$1" && return 0
+            [ "$2" = de ] || return 1
+            [[ "$1" =~ ^(README|CHANGELOG)(\.[a-z]{2})?\.md$ ]] || [[ "$1" =~ ^docs/ ]]
+          }
+          # Language rule (repositories are English): are the added lines mostly German? stdin = the patch of one file.
+          # Counted are frequent function words of both languages, not inline code and link targets.
+          # Exit 0 = German (at least 5 German words and more than twice as many as English ones).
+          is_german() {
+            LC_ALL=C awk '
+              BEGIN {
+                n = split("der die das und ist nicht mit für ein eine einen auf den dem des wird werden sich auch oder wenn noch nur zum zur bei", a, " ")
+                for (i = 1; i <= n; i++) de[a[i]] = 1
+                n = split("the and is not with for of to it be this or if are that was will from by as can should", b, " ")
+                for (i = 1; i <= n; i++) en[b[i]] = 1
+              }
+              /^\+/ && !/^\+\+\+/ {
+                z = tolower(substr($0, 2))
+                gsub(/`[^`]*`/, " ", z); gsub(/\]\([^)]*\)/, "] ", z)
+                n = split(z, w, /[^a-z\200-\377]+/)
+                for (i = 1; i <= n; i++) { if (w[i] in de) d++; else if (w[i] in en) e++ }
+              }
+              END { exit !(d >= 5 && d > 2 * e) }'
+          }
+          # Merge way: fast-forward or squash. $1 = WITH_APP, $2 = the checked head, $3 = author of the PR (login),
+          # $4 = repository private (true/false), $5 = one line "<status> <ahead_by> <behind_by> <sha> <author login>
+          # <author mail> <committer mail>" of the last commit of compare base...head (empty: not readable); stdin = its
+          # message. Output "ff" or "squash: <reason>"; exit 0. Any doubt is squash.
+          merge_way() {
+            local app="$1" head="$2" author="$3" private="$4" st ahead behind sha alogin amail cmail text
+            text="$(cat)"
+            [ "$app" = true ] || { echo "squash: no app token (a push with the workflow token starts no workflow)"; return 0; }
+            read -r st ahead behind sha alogin amail cmail _ <<<"$5"
+            if ! [[ "${ahead:-}" =~ ^[0-9]+$ && "${behind:-}" =~ ^[0-9]+$ ]]; then
+              echo "squash: compare of base and head not readable"; return 0
+            fi
+            [ "$behind" -eq 0 ] || { echo "squash: $behind commits behind the base"; return 0; }
+            [ "$ahead" -eq 1 ] || { echo "squash: $ahead commits ahead of the base (only one has a PR run of its own)"; return 0; }
+            [ "$st" = ahead ] || { echo "squash: compare status $st"; return 0; }
+            [ "$sha" = "$head" ] || { echo "squash: the commit on top of the base is not the checked head"; return 0; }
+            [ "$alogin" = "$author" ] || { echo "squash: commit author $alogin is not the PR author $author"; return 0; }
+            [[ "$amail" == *@users.noreply.github.com ]] || { echo "squash: author mail is no GitHub noreply address"; return 0; }
+            if [[ "$cmail" != *@users.noreply.github.com && "$cmail" != noreply@github.com ]]; then
+              echo "squash: committer mail is no GitHub noreply address"; return 0
+            fi
+            if grep -qiE '\[(skip ci|ci skip|no ci|skip actions|actions skip)\]|skip-checks: *true' <<<"$text"; then
+              echo "squash: the commit message switches CI off ([skip ci] & co.)"; return 0
+            fi
+            if [ "$private" != true ] && grep -qiE '^[[:space:]]*Claude-Session:' <<<"$text"; then
+              echo "squash: Claude-Session line in a public repo"; return 0
+            fi
+            echo ff
+          }
+          # Waiting period without a registry date. stdin = the patches of the PR; output every image of an added `FROM`
+          # or `image:` line that names a registry host (first path part with a dot, a colon or localhost), once each.
+          # Docker Hub images carry no host; an explicit one only costs the extra wait.
+          without_date() {
+            local z ref first
+            while IFS= read -r z; do
+              if [[ "$z" =~ ^\+[[:space:]]*FROM[[:space:]]+(--platform=[^[:space:]]+[[:space:]]+)?([^[:space:]]+) ]]; then
+                ref="${BASH_REMATCH[2]}"
+              elif [[ "$z" =~ ^\+[[:space:]]*(-[[:space:]]+)?image:[[:space:]]*[\"\']?([^[:space:]\"\']+) ]]; then
+                ref="${BASH_REMATCH[2]}"
+              else
+                continue
+              fi
+              [[ "$ref" == */* ]] || continue
+              first="${ref%%/*}"
+              [[ "$first" == *.* || "$first" == *:* || "$first" == localhost ]] || continue
+              echo "$ref"
+            done | sort -u
+          }
+          # Seconds left of the waiting period (0 = over). $1 = first sighting (ISO 8601), $2 = days, $3 = now (epoch).
+          # Exit 1 if $1 or $2 is not readable.
+          wait_left() {
+            local t left
+            [[ "$2" =~ ^[0-9]+$ ]] || return 1
+            [[ "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T ]] || return 1
+            t="$(date -u -d "$1" +%s 2>/dev/null)" || return 1
+            left=$(( t + $2 * 86400 - $3 ))
+            if [ "$left" -lt 0 ]; then left=0; fi
+            echo "$left"
+          }
+          # First sighting across Dependabot's PRs. stdin = lines "<sighting> <image>" (UTC, YYYY-MM-DDTHH:MM:SSZ);
+          # $@ = the images of this PR. Output the latest of the earliest sightings — the image seen last sets the clock.
+          # A line with another form is ignored. Exit 1 if an image has no sighting.
+          first_sighting() {
+            local image z d early result=""
+            local -a lines=()
+            mapfile -t lines
+            [ "$#" -gt 0 ] || return 1
+            for image in "$@"; do
+              early=""
+              for z in "${lines[@]}"; do
+                [ "${z#* }" = "$image" ] || continue
+                d="${z%% *}"
+                [[ "$d" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || continue
+                if [ -z "$early" ] || [[ "$d" < "$early" ]]; then early="$d"; fi
+              done
+              [ -n "$early" ] || return 1
+              if [ -z "$result" ] || [[ "$early" > "$result" ]]; then result="$early"; fi
+            done
+            echo "$result"
+          }
+          # Does a Dependabot PR bump this workflow repository? stdin = the dependency names, $1 = WORKFLOWS_REPO.
+          bumps_workflows_repo() {
+            local n
+            [ -n "$1" ] || return 1
+            while IFS= read -r n; do
+              if [ "$n" = "$1" ] || [[ "$n" == "$1/"* ]]; then return 0; fi
+            done
+            return 1
+          }
+          # <<< helpers
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || { emit nothing "no valid head"; exit 0; }
+          if ! WRONG="$(valid_inputs)"; then echo "wrong input of the wrapper: $WRONG" >&2; exit 1; fi
+          PR="$(gh api "repos/$REPO/commits/$HEAD_SHA/pulls" -q '.[0].number // ""')"
+          [[ "$PR" =~ ^[0-9]+$ ]] || { emit nothing "no PR for $HEAD_SHA"; exit 0; }
+          # Origin per API, never trust the event: author Dependabot (or the app), no fork, open, head unchanged.
+          J="$(gh api "repos/$REPO/pulls/$PR")"
+          AUTHOR="$(jq -r '.user.login' <<<"$J")"
+          KIND="$(pr_kind "$AUTHOR" "$(jq -r '.head.ref' <<<"$J")" "${APP_PR:-}" "${DOCS_PR:-}")"
+          [ -n "$KIND" ] || { emit nothing "author is not Dependabot (and no app or docs PR this repository accepts)"; exit 0; }
+          [ "$(jq -r '.head.repo.full_name == .base.repo.full_name' <<<"$J")" = "true" ] || { echo "fork, stop"; exit 1; }
+          [ "$(jq -r '.state' <<<"$J")" = "open" ] || { emit nothing "PR not open"; exit 0; }
+          [ "$(jq -r '.head.sha' <<<"$J")" = "$HEAD_SHA" ] || { emit nothing "head moved since the run"; exit 0; }
+          # A draft is a hold by a human, for every kind of PR.
+          [ "$(jq -r '.draft' <<<"$J")" = "false" ] || { emit nothing "draft, no auto-merge"; exit 0; }
+          # One comment per reason is enough; the workflow runs several times per PR.
+          already_said() {
+            [ "$(gh api "repos/$REPO/issues/$PR/comments" --paginate | jq -s --arg g "$1" \
+              '[.[][] | select(.user.login == "github-actions[bot]" and (.body | contains($g)))] | length')" != "0" ]
+          }
+          comment_once() {
+            if already_said "$1"; then emit nothing "$1 (already commented)"; else emit comment "$1"; fi
+          }
+          BASE="$(jq -r '.base.ref' <<<"$J")"
+          # Bring the head up to the base (with the app): `act` needs base and head branch — a Dependabot branch gets a
+          # merge commit marked `[dependabot skip]`, every other branch a rebase.
+          bring_up() {
+            BASE_OK="$BASE"; BRANCH_OK="$BRANCH"
+            emit update "$1"
+          }
+          # Red: check the base first, then judge. A red head behind the base is brought up and judged on the current base.
+          on_red() {
+            local behind
+            behind="$(gh api "repos/$REPO/compare/$BASE...$HEAD_SHA" -q .behind_by)"
+            case "$(red_action "$behind" "$WITH_APP")" in
+              update) bring_up "$1 on an outdated base ($behind commits behind $BASE)" ;;
+              by_hand) comment_once "$1 on an outdated base — without the app nobody brings it up (@dependabot rebase)" ;;
+              *) comment_once "$1" ;;
+            esac
+          }
+          # Release attachments of a pin PR: expected from the SHA256SUMS of the release, actual at the head of the PR.
+          # $1 = source repository, $2 = tag. Output: a summary (exit 0) or the reason (exit 1).
+          check_attachments() {
+            local srepo="$1" stag="$2" aid p h result
+            local sums="$RUNNER_TEMP/attachment-sums" expected="$RUNNER_TEMP/attachment-expected" actual="$RUNNER_TEMP/attachment-actual"
+            local file="$RUNNER_TEMP/attachment-file" tag_re="${2//./\\.}"
+            grep -qE "^\+[[:space:]]+image:[[:space:]]+[^[:space:]]+:${tag_re}@sha256:" <<<"$PATCHES" \
+              || { echo "the PR raises no pin to $stag"; return 1; }
+            if ! aid="$(gh api "repos/$srepo/releases/tags/$stag" -q '.assets[] | select(.name == "SHA256SUMS") | .id')" \
+               || ! [[ "$aid" =~ ^[0-9]+$ ]]; then
+              echo "release $stag of $srepo missing or without SHA256SUMS"; return 1
+            fi
+            gh api "repos/$srepo/releases/assets/$aid" -H "Accept: application/octet-stream" > "$sums" \
+              || { echo "SHA256SUMS of $srepo $stag not loadable"; return 1; }
+            # shellcheck disable=SC2086  # PIN_ATTACHMENTS is a list
+            attachment_expected "$sums" "$srepo" ${PIN_ATTACHMENTS:-} > "$expected" \
+              || { echo "PIN_ATTACHMENTS or SHA256SUMS of $srepo $stag not readable (or a named file is missing in it)"; return 1; }
+            : > "$actual"
+            while read -r p _; do
+              if gh api "repos/$REPO/contents/$p?ref=$HEAD_SHA" -H "Accept: application/vnd.github.raw" > "$file" < /dev/null; then
+                h="$(sha256sum < "$file")"; echo "$p ${h%% *}" >> "$actual"
+              else
+                echo "$p -" >> "$actual"
+              fi
+            done < "$expected"
+            result="$(attachments_ok "$expected" "$actual" <<<"$OTHERS")" || { echo "$result"; return 1; }
+            echo "$srepo $stag: $result"
+          }
+          # Breaking release in a pin PR. Output "free" or the reason to hold. Whatever cannot be read is a reason (fail
+          # safe); only a complete pass ends with "free". The log goes to stderr.
+          check_break() {
+            local pairs tags tag name source tok old new kind g cfg file ref_o ref_n lines nr
+            local fo="$RUNNER_TEMP/changelog-old" fn="$RUNNER_TEMP/changelog-new"
+            pairs="$(pin_tags <<<"$PATCHES")"
+            [ -n "$pairs" ] || { echo "tags of the pin lines not readable"; return; }
+            tags="$(cut -d' ' -f2 <<<"$pairs" | sort -u)"
+            [[ "$tags" != *$'\n'* ]] || { echo "more than one new tag ($(tr '\n' ' ' <<<"$tags"))"; return; }
+            tag="$tags"
+            name="$(pin_source "$BRANCH" "$tag")"
+            source="${REPO%%/*}/$name"
+            [[ "$name" =~ ^[a-z0-9._-]+$ ]] || { echo "source repository of branch $BRANCH not readable"; return; }
+            tok="${SOURCE_TOKEN:-$GH_TOKEN}"
+            while read -r old new; do
+              [ "$old" != "$new" ] || continue
+              kind="$(tag_kind "$new")"
+              [ "$(tag_kind "$old")" = "$kind" ] || { echo "$source $old → $new: tag forms differ"; return; }
+              case "$kind" in
+                semver)
+                  if g="$(semver_break "$old" "$new")"; then echo "$source $old → $new: $g"; return; fi
+                  ref_o="$old"; ref_n="$new" ;;
+                date) ref_o="$old"; ref_n="$new" ;;
+                main) ref_o="${old#main-}"; ref_n="${new#main-}" ;;
+                *) echo "$source $old → $new: unknown tag form"; return ;;
+              esac
+              cfg="$(GH_TOKEN="$tok" gh api "repos/$source/contents/.github/release-automatik.json?ref=$ref_n" \
+                -H "Accept: application/vnd.github.raw" < /dev/null)" \
+                || { echo "$source $old → $new: .github/release-automatik.json not readable"; return; }
+              file="$(jq -r 'if (.changelog | type) == "null" then "-" else (.changelog.datei // "") end' <<<"$cfg")" \
+                || file=""
+              if [ "$file" = "-" ]; then echo "$source $old → $new: no changelog (release-automatik.json)" >&2; continue; fi
+              if ! [[ "$file" =~ ^[A-Za-z0-9_][A-Za-z0-9._/-]*$ ]] || [[ "$file" == *..* ]]; then
+                echo "$source $old → $new: changelog file not readable from release-automatik.json"; return
+              fi
+              if ! GH_TOKEN="$tok" gh api "repos/$source/contents/$file?ref=$ref_o" -H "Accept: application/vnd.github.raw" \
+                   > "$fo" < /dev/null \
+                 || ! GH_TOKEN="$tok" gh api "repos/$source/contents/$file?ref=$ref_n" -H "Accept: application/vnd.github.raw" \
+                   > "$fn" < /dev/null; then
+                echo "$source $old → $new: $file not readable"; return
+              fi
+              lines="$(added_lines "$fo" "$fn")" || { echo "$source $old → $new: $file not comparable"; return; }
+              if g="$(changelog_break <<<"$lines")"; then
+                # The place for the comment: the line number of the mark in the new changelog (first match; new sections
+                # stand on top). Without a match (the line was shortened for the comment) the file alone.
+                nr="$(grep -nF -m1 -- "$g" "$fn" | cut -d: -f1)" || nr=""
+                echo "$source $old → $new: $file${nr:+:$nr} declares a break (\"$g\")"; return
+              fi
+              echo "$source $old → $new: no break (semver and $file)" >&2
+            done <<<"$pairs"
+            echo free
+          }
+          # Hold once per reason (the reason names old → new tag): a human who takes the PR out of the draft is not
+          # overruled, a new release in the rolling PR holds again.
+          hold_once() {
+            if already_said "$1"; then emit nothing "$1 (already held — release by hand)"; else emit hold "$1"; fi
+          }
+          BRANCH="$(jq -r '.head.ref' <<<"$J")"
+          REASON=""
+          FOLLOW_UP=""
+          VERSION=""
+          if [ "$KIND" = dependabot ]; then
+            # Ecosystem from the branch (dependabot/<ecosystem>/...). The update type decides nothing (majors merge
+            # too); it only goes into the log.
+            ECO="${BRANCH#dependabot/}"; ECO="${ECO%%/*}"
+            # Orphaned: Dependabot no longer maintains the PR. Two signs: Dependabot says so itself, or no entry of the
+            # dependabot.yml on the base fits the branch (own separator: no statement).
+            # Read first, then search: `gh ... | grep -q` under pipefail is a coin toss (grep closes early, SIGPIPE).
+            DB_SAYS="$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
+              -q '.[] | select(.user.login == "dependabot[bot]") | .body')"
+            if dependabot_gave_up <<<"$DB_SAYS"; then
+              comment_once "orphaned: Dependabot no longer maintains this PR (see its comment) — please close it; is the content on $BASE already?"
+              exit 0
+            fi
+            if DBY="$(gh api "repos/$REPO/contents/.github/dependabot.yml?ref=$BASE" -q .content | base64 -d)" \
+               && [ -n "$DBY" ] && ! grep -q 'separator' <<<"$DBY"; then
+              ENTRIES="$(yq -o=json '.' <<<"$DBY" | jq -r '.updates[]? | ."package-ecosystem" as $e
+                | if has("directories") then (.directories[] | "\($e) directories \(.)")
+                  else "\($e) directory \(.directory // "/")" end')"
+              if [ -n "$ENTRIES" ] && orphaned "$BRANCH" <<<"$ENTRIES"; then
+                comment_once "orphaned: no entry in .github/dependabot.yml on $BASE creates the branch $BRANCH — Dependabot never brings it up; please close it; is the content on $BASE already?"
+                exit 0
+              fi
+            fi
+            COMMITS="$(gh api "repos/$REPO/pulls/$PR/commits" --paginate)"
+            MESSAGES="$(jq -r '.[].commit.message' <<<"$COMMITS")"
+            TYPES="$(grep -oE 'update-type: version-update:semver-(major|minor|patch)' <<<"$MESSAGES" | sort -u || true)"
+            echo "ecosystem: $ECO, update type: ${TYPES:-not readable}"
+            NAMES="$(sed -n 's/^[- ]*dependency-name: *//p' <<<"$MESSAGES" | sort -u)"
+            # A bump of this workflow repository is accompanied, never merged by the workflow it changes.
+            if bumps_workflows_repo "$WORKFLOWS_REPO" <<<"$NAMES"; then
+              comment_once "bump of the shared workflows ($WORKFLOWS_REPO): accompanied, merge by hand once the checks are green"
+              exit 0
+            fi
+            # Foreign commits hold the PR. One exception: the merge commit the app adds to bring a Dependabot branch up
+            # to the base — author the app, two parents, `[dependabot skip]` in the message, and its second parent already
+            # on the base (it brings in nothing but the base).
+            # shellcheck disable=SC2016  # a jq filter: $app is jq's --arg, not the shell's
+            CATCH_UP='.author.login == $app and (.parents | length) == 2 and (.commit.message | test("\\[dependabot skip\\]"; "i"))'
+            [ "$(jq -r --arg app "$APP_LOGIN" "[.[] | select(.author.login != \"dependabot[bot]\") | select(($CATCH_UP) | not)] | length" \
+                <<<"$COMMITS")" = "0" ] || REASON="commits that do not come from Dependabot"
+            for p2 in $(jq -r --arg app "$APP_LOGIN" ".[] | select($CATCH_UP) | .parents[1].sha" <<<"$COMMITS"); do
+              [[ "$p2" =~ ^[0-9a-f]{40}$ ]] || { REASON="commits that do not come from Dependabot"; break; }
+              case "$(gh api "repos/$REPO/compare/$p2...$BASE" -q .status)" in
+                identical|ahead) ;;
+                *) REASON="commits that do not come from Dependabot (the app's catch-up brings more than $BASE)"; break ;;
+              esac
+            done
+            case " $AUTO_ECOSYSTEMS " in *" $ECO "*) ;; *) REASON="${REASON:-no required check verifies \"$ECO\"}" ;; esac
+            # Actions only if EVERY updated action runs in a required workflow ON THE PR: jobs and steps that hang on
+            # the tag do not count — their bump would break only at the release. A dress rehearsal (a step with
+            # `ref_type != 'tag'` against a throwaway target) counts.
+            if [ -z "$REASON" ] && [ "$ECO" = "github_actions" ]; then
+              ON_TAG="ref_type *== *.tag.|startsWith\\(github\\.ref, *.refs/tags"
+              RUNNING=""
+              for wf in $REQUIRED_WORKFLOWS; do
+                TEXT="$(gh api "repos/$REPO/contents/.github/workflows/$wf?ref=$HEAD_SHA" -q .content | base64 -d)"
+                RUNNING+="$(ON_TAG="$ON_TAG" yq -r '.jobs[]
+                  | select(((.if // "") | test(strenv(ON_TAG))) | not)
+                  | .steps[]?
+                  | select(((.if // "") | test(strenv(ON_TAG))) | not)
+                  | .uses // ""' <<<"$TEXT" | sed 's/@.*//')"$'\n'
+              done
+              [ -n "$NAMES" ] || REASON="updated actions not readable"
+              while IFS= read -r n; do
+                [ -z "$n" ] && continue
+                grep -qxE "${n//./\\.}(/.*)?" <<<"$RUNNING" && continue
+                # Verified after the merge: only what the repository enters that way (the kit checks that the action
+                # stands in a post-merge workflow).
+                case " ${POST_MERGE_VERIFIED:-} " in
+                  *" $n "*) echo "action \"$n\": verified after the merge (post-merge run)"; continue ;;
+                esac
+                REASON="action \"$n\" runs in no required workflow on the PR"; break
+              done <<<"$NAMES"
+            fi
+            # Touches the PR the image, release.yml cuts a patch release after the merge.
+            if [ -z "$REASON" ] && [ -n "${IMAGE_PATHS:-}" ]; then
+              FILES="$(gh api "repos/$REPO/pulls/$PR/files" --paginate -q '.[].filename')"
+              # shellcheck disable=SC2086  # IMAGE_PATHS is a list of patterns
+              if touches_image $IMAGE_PATHS <<<"$FILES"; then FOLLOW_UP=vorbereiten; fi
+            fi
+          elif [ "$KIND" = docs ]; then
+            # Docs PR: author with write access, only docs, language rule (drafts: above, for all).
+            case "$(jq -r '.author_association' <<<"$J")" in
+              OWNER|MEMBER|COLLABORATOR) ;;
+              *) REASON="author without write access to the repository ($(jq -r '.author_association' <<<"$J"))" ;;
+            esac
+            if [ -z "$REASON" ]; then
+              DOCS="$(gh api "repos/$REPO/pulls/$PR/files" --paginate \
+                -q '.[] | "\(.status)\u001f\(.filename)\u001f\(.previous_filename // "")"')"
+              FOREIGN="$(only_docs <<<"$DOCS")" || REASON="docs branch $BRANCH changes more than docs ($FOREIGN)"
+            fi
+            if [ -z "$REASON" ]; then
+              # Read first, then loop: if the API fails, set -e stops here — never an empty loop that would mean
+              # "no German".
+              LANG_FILES="$(gh api "repos/$REPO/pulls/$PR/files" --paginate \
+                -q '.[] | select(.status != "removed") | "\(.filename)\u001f\(.patch // "" | @base64)"')"
+              while IFS=$'\x1f' read -r f diff64; do
+                [ -n "$f" ] || continue
+                language_free "$f" "${DOCS_LANGUAGE:-}" && continue
+                [ -n "$diff64" ] || { REASON="patch of $f not readable — language rule not checkable"; break; }
+                if base64 -d <<<"$diff64" | is_german; then
+                  REASON="language rule: $f is mostly German, the repositories are English (a German version is a translation: folder de/ or .de before the extension)"
+                  break
+                fi
+              done <<<"$LANG_FILES"
+            fi
+          else
+            # App PR (release/pin): every commit from the author of the PR, and only what the kind allows.
+            COMMITS="$(gh api "repos/$REPO/pulls/$PR/commits" --paginate)"
+            [ "$(jq -r --arg a "$AUTHOR" '[.[] | select(.author.login != $a)] | length' <<<"$COMMITS")" = "0" ] \
+              || REASON="commits that do not come from $AUTHOR"
+            FILES="$(gh api "repos/$REPO/pulls/$PR/files" --paginate -q '.[].filename')"
+            if [ -z "$REASON" ] && [ "$KIND" = release ]; then
+              # shellcheck disable=SC2086  # RELEASE_FILES is a list
+              only_files ${RELEASE_FILES:-} <<<"$FILES" || REASON="release PR changes more than RELEASE_FILES (${RELEASE_FILES:-empty})"
+              FOLLOW_UP=taggen
+              VERSION="${BRANCH#release/v}"
+            fi
+            if [ -z "$REASON" ] && [ "$KIND" = pin ]; then
+              OTHERS="$(gh api "repos/$REPO/pulls/$PR/files" --paginate \
+                -q '.[] | select(.filename | test("^[A-Za-z0-9_-][A-Za-z0-9._-]*/[A-Za-z0-9_-][A-Za-z0-9._-]*/compose\\.yaml$") | not) | "\(.status) \(.filename)"')"
+              PATCHES="$(gh api "repos/$REPO/pulls/$PR/files" --paginate \
+                -q '.[] | select(.filename | test("^[A-Za-z0-9_-][A-Za-z0-9._-]*/[A-Za-z0-9_-][A-Za-z0-9._-]*/compose\\.yaml$")) | .patch // "PATCH MISSING"')"
+              # Inventory pin lines: files of PIN_LINES (and a changelog fragment) leave OTHERS when they pass
+              # inventory_pins; INVENTORY counts the accepted pin files.
+              INVENTORY=0
+              if [ -n "${PIN_LINES:-}" ] && [ -n "$OTHERS" ]; then
+                RAW="$(gh api "repos/$REPO/pulls/$PR/files" --paginate \
+                  -q '.[] | select(.filename | test("^[A-Za-z0-9_-][A-Za-z0-9._-]*/[A-Za-z0-9_-][A-Za-z0-9._-]*/compose\\.yaml$") | not) | "\(.status)\u001f\(.filename)\u001f\(.patch // "" | @base64)"')"
+                # shellcheck disable=SC2086  # PIN_LINES is a list
+                if INV="$(inventory_pins "${PIN_FRAGMENTS:-}" ${PIN_LINES} <<<"$RAW")"; then
+                  OTHERS="$(sed -n 's/^rest //p' <<<"$INV")"
+                  INVENTORY="$(sed -n '/^pin /p' <<<"$INV" | wc -l)"
+                else
+                  REASON="PIN_LINES: an entry is not <file>=<key> (${PIN_LINES})"
+                fi
+              fi
+              # shellcheck disable=SC2086  # PIN_ATTACHMENTS is a list
+              if [ -n "$REASON" ]; then
+                :
+              elif ! SOURCE="$(attachment_source "$BRANCH" ${PIN_ATTACHMENTS:-})"; then
+                REASON="PIN_ATTACHMENTS: two source repositories fit the branch $BRANCH"
+              elif [ -z "$SOURCE" ] && [ -n "$OTHERS" ]; then
+                REASON="pin PR changes more than <folder>/<name>/compose.yaml"
+              elif { [ -n "$PATCHES" ] || [ "$INVENTORY" = 0 ]; } && ! only_pin_lines "${PIN_PREFIX:-}" <<<"$PATCHES"; then
+                REASON="pin PR changes more than pin lines of ${PIN_PREFIX:-(PIN_PREFIX missing)}"
+              elif [ -n "$SOURCE" ] && ! ATTACH="$(check_attachments "${SOURCE% *}" "${SOURCE#* }")"; then
+                REASON="release attachments: $ATTACH"
+              fi
+            fi
+          fi
+          if [ -n "$REASON" ]; then comment_once "$REASON"; exit 0; fi
+          # Earlier sightings of this PR's images: Dependabot's docker PRs of the last 14 days (or twice the cooldown) —
+          # open, closed or merged — that touch a file with such an image and whose newest commit is older than this
+          # PR's. Output lines "<newest commit of that PR> <image>". Exit 1 on an API error. A PR the search misses only
+          # costs wait, never an early merge.
+          earlier_sightings() {
+            local window since raw list nr date patches image n
+            window=14
+            if [ $(( DAYS * 2 )) -gt "$window" ]; then window=$(( DAYS * 2 )); fi
+            since="$(date -u -d "@$(( NOW - window * 86400 ))" +%Y-%m-%d)"
+            # shellcheck disable=SC2016  # $q is a GraphQL variable, not a shell one
+            raw="$(gh api graphql -f query='query($q: String!) { search(query: $q, type: ISSUE, first: 100) { nodes { ... on PullRequest { number headRefName commits(last: 1) { nodes { commit { committedDate } } } files(first: 100) { nodes { path } } } } } }' \
+              -f q="repo:$REPO is:pr author:app/dependabot created:>=$since" < /dev/null)" || return 1
+            list="$(jq -r --argjson pr "$PR" --arg before "$OWN" --arg files "$UNDATED_FILES" '
+              ($files | split("\n") | map(select(. != ""))) as $d
+              | .data.search.nodes | if type == "array" then .[] else error("no search result") end
+              | select(.number != $pr and ((.headRefName // "") | startswith("dependabot/docker")))
+              | (.commits.nodes[0].commit.committedDate // "") as $c
+              | select($c != "" and $c < $before)
+              | select(any(.files.nodes[]?.path; IN($d[])))
+              | "\(.number) \($c)"' <<<"$raw")" || return 1
+            n=0
+            if [ -n "$list" ]; then n="$(wc -l <<<"$list")"; fi
+            echo "earlier Dependabot PRs with a file of $UNDATED: $n (created since $since)" >&2
+            while read -r nr date; do
+              [ -n "$nr" ] || continue
+              patches="$(gh api "repos/$REPO/pulls/$nr/files" --paginate -q '.[].patch // ""' < /dev/null)" || return 1
+              while IFS= read -r image; do
+                if [ -z "$image" ] || ! grep -qxF -- "$image" <<<"$IMAGES"; then continue; fi
+                echo "earlier sighting: #$nr $date $image" >&2
+                echo "$date $image"
+              done < <(without_date <<<"$patches")
+            done <<<"$list"
+          }
+          # Waiting period without a registry date: Dependabot keeps its cooldown only where it knows a publication date
+          # and skips it for every other registry. Such a docker PR merges only when the first sighting of its images is
+          # at least the cooldown old (default-days of the ecosystem's entries, else 3).
+          if [ "$KIND" = dependabot ] && { [ "$ECO" = docker ] || [ "$ECO" = docker_compose ]; }; then
+            # Read first, then loop: an API error ends the step under set -e, never an empty list.
+            DIFFS="$(gh api "repos/$REPO/pulls/$PR/files" --paginate -q '.[] | "\(.filename)\u001f\(.patch // "" | @base64)"')"
+            UNDATED=""; UNDATED_FILES=""
+            while IFS=$'\x1f' read -r f diff64; do
+              [ -n "$f" ] || continue
+              B="$(base64 -d <<<"$diff64" | without_date)"
+              if [ -n "$B" ]; then UNDATED+="$B"$'\n'; UNDATED_FILES+="$f"$'\n'; fi
+            done <<<"$DIFFS"
+            UNDATED="$(sed '/^$/d' <<<"$UNDATED" | sort -u)"
+            if [ -n "$UNDATED" ]; then
+              IMAGES="$UNDATED"
+              UNDATED="$(tr '\n' ' ' <<<"$UNDATED")"; UNDATED="${UNDATED% }"
+              DAYS=3
+              if [ -n "${DBY:-}" ] && ! grep -q 'separator' <<<"$DBY"; then
+                DAYS="$(yq -o=json '.' <<<"$DBY" | jq -r --arg e "${ECO//_/-}" \
+                  '[.updates[]? | select(."package-ecosystem" == $e) | .cooldown."default-days" // empty] | max // 3')"
+              fi
+              SEEN="$(jq -r 'last.commit.committer.date // ""' <<<"$COMMITS")"
+              NOW="$(date -u +%s)"
+              if ! LEFT="$(wait_left "$SEEN" "$DAYS" "$NOW")"; then
+                comment_once "waiting period not checkable: $UNDATED has no registry date, and the first sighting (\"$SEEN\") or the cooldown (\"$DAYS\") is not readable"
+                exit 0
+              fi
+              # This PR's commit is no first sighting when Dependabot replaced a group PR: the earliest sighting of the
+              # same image (name, tag and digest) in an earlier Dependabot PR counts.
+              if [ "$LEFT" -gt 0 ]; then
+                OWN="$(date -u -d "$SEEN" +%Y-%m-%dT%H:%M:%SZ)"
+                if ! EARLY="$(earlier_sightings)"; then
+                  emit nothing "waiting period not checkable: the earlier Dependabot PRs with $UNDATED are not readable (API) — no merge, the next run checks again"
+                  exit 0
+                fi
+                # shellcheck disable=SC2086  # UNDATED is a list of image references, none with a blank
+                if ! SEEN="$( { while IFS= read -r B; do echo "$OWN $B"; done <<<"$IMAGES"; printf '%s\n' "$EARLY"; } | first_sighting $UNDATED)" \
+                   || ! LEFT="$(wait_left "$SEEN" "$DAYS" "$NOW")"; then
+                  emit nothing "waiting period not checkable: no first sighting of $UNDATED — no merge, the next run checks again"
+                  exit 0
+                fi
+              fi
+              if [ "$LEFT" -gt 0 ]; then
+                emit wait "waiting period: $UNDATED has no registry date (Dependabot skips its cooldown there); first seen $SEEN, mergeable from $(date -u -d "@$(( NOW + LEFT ))" +%Y-%m-%dT%H:%MZ) ($DAYS days) — the six-hour run checks again"
+                exit 0
+              fi
+              echo "waiting period over: $UNDATED, first seen $SEEN ($DAYS days)"
+            fi
+          fi
+          # Breaking release: only pin PRs of the app, before any wait for the checks. Inventory pins only (no compose
+          # line): a commit SHA has no tag and no release, nothing to compare.
+          if [ "$KIND" = pin ] && [ -n "${PATCHES:-}" ]; then
+            BREAK="$(check_break)"
+            if [ "$BREAK" != free ]; then hold_once "breaking release: ${BREAK:-check without result}"; exit 0; fi
+          fi
+          # Stacked pin PR. State of the required workflows of a head ($1): red if one is red, running if one has not
+          # finished (or not started), else green.
+          required_state() {
+            local runs wf l state=green
+            runs="$(gh api "repos/$REPO/actions/runs?head_sha=$1&event=pull_request&per_page=100" -q '.workflow_runs')"
+            for wf in $REQUIRED_WORKFLOWS; do
+              l="$(jq -c --arg p ".github/workflows/$wf" '[.[] | select(.path == $p)] | sort_by(.created_at) | last // empty' <<<"$runs")"
+              if [ -z "$l" ] || [ "$(jq -r '.status' <<<"$l")" != completed ]; then state=running; continue; fi
+              if [ "$(jq -r '.conclusion' <<<"$l")" != success ]; then echo red; return 0; fi
+            done
+            echo "$state"
+          }
+          SUPERSEDED=""
+          if [ "$KIND" = pin ]; then
+            mapfile -t OWN_COMMITS < <(jq -r '.[].sha' <<<"$COMMITS")
+            OPEN_PRS="$(gh api "repos/$REPO/pulls?state=open&per_page=100" --paginate -q '.[] | "\(.number) \(.head.sha) \(.draft)"')"
+            BELOW="$(stacked_below "$PR" "${OWN_COMMITS[@]}" <<<"$OPEN_PRS")"
+            if [ -n "$BELOW" ]; then
+              read -r B_NR B_SHA B_DRAFT <<<"$BELOW"
+              B_DATE="$(jq -r --arg s "$B_SHA" '.[] | select(.sha == $s) | .commit.committer.date // ""' <<<"$COMMITS")"
+              B_AGE=""
+              if B_SEC="$(date -u -d "$B_DATE" +%s 2>/dev/null)" && [ -n "$B_DATE" ]; then
+                B_AGE=$(( $(date -u +%s) - B_SEC ))
+              fi
+              VERDICT="$(stacked_verdict "$B_DRAFT" "$B_AGE" "$(required_state "$B_SHA")")"
+              if [ "$VERDICT" = wait ]; then
+                emit nothing "stacked on #$B_NR — waits for its merge (its CI end or the six-hour run checks again)"
+                exit 0
+              fi
+              [[ "$B_NR" =~ ^[0-9]+$ ]] || { emit nothing "PR below not readable"; exit 0; }
+              SUPERSEDED="$B_NR"
+              echo "stacked on #$B_NR, which no longer has right of way (${VERDICT#over }) — goes on, closes #$B_NR after the merge"
+            fi
+          fi
+          # Every required workflow must have run and be green for exactly this head. If one still runs, this run ends;
+          # its end triggers the next attempt.
+          RUNS="$(gh api "repos/$REPO/actions/runs?head_sha=$HEAD_SHA&event=pull_request&per_page=100" -q '.workflow_runs')"
+          for wf in $REQUIRED_WORKFLOWS; do
+            L="$(jq -c --arg p ".github/workflows/$wf" '[.[] | select(.path == $p)] | sort_by(.created_at) | last // empty' <<<"$RUNS")"
+            [ -n "$L" ] || { emit nothing "waits for $wf (no run yet)"; exit 0; }
+            [ "$(jq -r '.status' <<<"$L")" = "completed" ] || { emit nothing "waits for $wf"; exit 0; }
+            RESULT="$(jq -r '.conclusion' <<<"$L")"
+            [ "$RESULT" = "success" ] || { on_red "required workflow $wf is red ($RESULT)"; exit 0; }
+          done
+          # Merge way: one read of compare base...head, the decision in merge_way. An API error leaves the line empty,
+          # and that is squash. Base and branch go into API paths of `act` and `delete-branch` — only in plain ref form.
+          decide_merge_way() {
+            local raw="" line="" text="" verdict ref_re
+            if raw="$(gh api "repos/$REPO/compare/$BASE...$HEAD_SHA" -q '"\(.status) \(.ahead_by) \(.behind_by) \(.commits[-1].sha // "-") \(.commits[-1].author.login // "-") \(.commits[-1].commit.author.email // "-") \(.commits[-1].commit.committer.email // "-")", (.commits[-1].commit.message // "")')"; then
+              line="${raw%%$'\n'*}"
+              if [[ "$raw" == *$'\n'* ]]; then text="${raw#*$'\n'}"; fi
+            fi
+            verdict="$(merge_way "$WITH_APP" "$HEAD_SHA" "$AUTHOR" "$(jq -r '.base.repo.private' <<<"$J")" "$line" <<<"$text")"
+            ref_re='^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$'
+            if [ "$verdict" = ff ] && { ! [[ "$BASE" =~ $ref_re && "$BRANCH" =~ $ref_re ]] || [[ "$BASE$BRANCH" == *..* ]] \
+                 || [ "$BASE" = "$BRANCH" ]; }; then
+              verdict="squash: base or head branch name not in plain ref form"
+            fi
+            if [ "$verdict" = ff ]; then
+              MERGE_WAY=ff; BASE_OK="$BASE"; BRANCH_OK="$BRANCH"
+              echo "merge way: fast-forward of $BASE to ${HEAD_SHA:0:7}"
+            else
+              MERGE_WAY=squash
+              echo "merge way: $verdict"
+            fi
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              echo "merge way: ${verdict}" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          }
+          # All green. Now the checks that come AFTER their workflow (CodeQL result): wait until GitHub shows the PR as
+          # mergeable and no check is running any more — with a deadline.
+          for _ in $(seq 1 30); do
+            P="$(gh pr view "$PR" --repo "$REPO" --json state,headRefOid,mergeStateStatus,statusCheckRollup)"
+            [ "$(jq -r '.state' <<<"$P")" = "OPEN" ] || { emit nothing "PR no longer open"; exit 0; }
+            [ "$(jq -r '.headRefOid' <<<"$P")" = "$HEAD_SHA" ] || { emit nothing "head moved"; exit 0; }
+            RED="$(jq -r '[.statusCheckRollup[] | select(((.conclusion // .state // "") | test("FAILURE|ERROR|CANCELLED|TIMED_OUT|ACTION_REQUIRED|STARTUP_FAILURE")) ) | (.name // .context)] | unique | join(", ")' <<<"$P")"
+            [ -z "$RED" ] || { on_red "check red ($RED)"; exit 0; }
+            PENDING="$(jq -r '[.statusCheckRollup[] | select((.status // "COMPLETED") != "COMPLETED" or (.state // "") == "PENDING")] | length' <<<"$P")"
+            case "$(jq -r '.mergeStateStatus' <<<"$P")" in
+              CLEAN) if [ "$PENDING" = "0" ]; then decide_merge_way; emit merge ""; exit 0; fi ;;
+              BEHIND)
+                if [ "$WITH_APP" = "true" ]; then bring_up "branch outdated"; else emit nothing "branch outdated — without the app nobody brings it up (@dependabot rebase)"; fi
+                exit 0 ;;
+              DIRTY)
+                if [ "$KIND" = docs ]; then emit nothing "conflict — bring the branch up to $BASE"; else emit nothing "conflict — Dependabot brings it up itself"; fi
+                exit 0 ;;
+            esac
+            sleep 20
+          done
+          emit nothing "not mergeable after 10 min — the scheduled run (every 6 h) checks again"
+      - name: Load at failure
+        if: failure()
+        run: |
+          # >>> load note
+          fields=()
+          fields+=("runner=${RUNNER_NAME:-?}" "host=$(uname -n 2>/dev/null || echo '?')")
+          cpus=""
+          if read -r cpuset 2>/dev/null < /sys/fs/cgroup/cpuset.cpus.effective && [ -n "$cpuset" ]; then
+            cpus="$(awk -v s="$cpuset" 'BEGIN { n = split(s, t, ","); for (i = 1; i <= n; i++) c += (split(t[i], r, "-") == 2) ? r[2] - r[1] + 1 : 1; print c }')"
+          fi
+          [ -n "$cpus" ] || cpus="$(grep -c '^processor' /proc/cpuinfo 2>/dev/null)" || cpus='?'
+          cores_field="cores=$cpus"
+          [ -n "${CI_KERNE:-}" ] && cores_field+=" ci_cores=$CI_KERNE"
+          if read -r q p 2>/dev/null < /sys/fs/cgroup/cpu.max && [ "$q" != max ] && [ "${p:-0}" -gt 0 ] 2>/dev/null; then
+            cores_field+=" cpu_quota=$(awk -v q="$q" -v p="$p" 'BEGIN { printf "%.1f", q / p }')"
+          fi
+          fields+=("$cores_field")
+          if read -r l1 l5 l15 _ 2>/dev/null < /proc/loadavg; then fields+=("loadavg=$l1/$l5/$l15"); fi
+          for art in cpu memory io; do
+            z="$(grep -m1 '^some' "/proc/pressure/$art" 2>/dev/null)" || continue
+            a10="${z#*avg10=}"; a10="${a10%% *}"; a60="${z#*avg60=}"; a60="${a60%% *}"
+            fields+=("psi_${art/memory/mem}=$a10/$a60")
+          done
+          mem="$(awk '/^MemAvailable:/ { a = $2 } /^MemTotal:/ { t = $2 } END { if (a && t) printf "%d/%d", a / 1024, t / 1024 }' /proc/meminfo 2>/dev/null)"
+          [ -n "$mem" ] && fields+=("mem_free=${mem}MiB")
+          if [ -n "${GITHUB_EVENT_PATH:-}" ] && start="$(stat -c %Y "$GITHUB_EVENT_PATH" 2>/dev/null)"; then
+            d=$(( $(date +%s) - start )); fields+=("job=$((d / 60))m$((d % 60))s")
+          fi
+          line="load-at-failure: $(printf '%s · ' "${fields[@]}")"; line="${line% · }"
+          echo "$line"
+          echo "::notice title=load-at-failure::$line"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && ! { printf -- '- %s\n' "$line" >> "$GITHUB_STEP_SUMMARY"; } 2>/dev/null; then
+            echo "job summary not writable — the line is in the log and the annotation"
+          fi
+          exit 0
+          # <<< load note
+
+  act:
+    timeout-minutes: 10
+    needs: decide
+    if: contains(fromJSON('["merge", "comment", "update", "hold", "wait"]'), needs.decide.outputs.action)
+    runs-on: ${{ inputs.runner }}
+    env:
+      WITH_APP: ${{ secrets.AUTOMERGE_APP_KEY != '' && inputs.app_client_id != '' }}
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write       # `gh workflow run` for the post-merge run (without the app) and the release automation
+    outputs:
+      ff: ${{ steps.ff.outcome }}
+    steps:
+      - name: App token (only this repository, only the three permissions)
+        id: app
+        if: env.WITH_APP == 'true' && needs.decide.outputs.action != 'comment' && needs.decide.outputs.action != 'wait'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc  # v3.4.0
+        with:
+          client-id: ${{ inputs.app_client_id }}
+          private-key: ${{ secrets.AUTOMERGE_APP_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
+
+      # Fast-forward: move the base to exactly the checked head, never forced. GitHub refuses when the base moved or a
+      # protection rule says no — then the next step squashes (`continue-on-error`). With the app token the push
+      # starts the workflows of the default branch.
+      - name: Fast-forward (app)
+        id: ff
+        if: needs.decide.outputs.action == 'merge' && env.WITH_APP == 'true' && needs.decide.outputs.merge_way == 'ff'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          BASE: ${{ needs.decide.outputs.base }}
+          HEAD_SHA: ${{ needs.decide.outputs.sha }}
+        run: |
+          gh api "repos/$REPO/git/refs/heads/$BASE" -X PATCH -f sha="$HEAD_SHA" -F force=false
+
+      # With the app the merge push starts the workflows of the default branch itself. Squash whenever `decide` chose
+      # it, and as the fallback of a refused fast-forward (its error stands in the step above).
+      - name: Merge (app)
+        if: >
+          needs.decide.outputs.action == 'merge' && env.WITH_APP == 'true' &&
+          (needs.decide.outputs.merge_way != 'ff' || steps.ff.outcome == 'failure')
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ needs.decide.outputs.pr }}
+          HEAD_SHA: ${{ needs.decide.outputs.sha }}
+          FF: ${{ steps.ff.outcome }}
+        run: |
+          echo "merge way: squash${FF:+, fast-forward: $FF}"
+          gh pr merge "$PR" --repo "$REPO" --squash --delete-branch --match-head-commit "$HEAD_SHA"
+
+      # Not a Dependabot branch (release/pin/docs PR of the app or a human): rebase, the author of the commits stays.
+      # The push with the app token starts the PR CI again.
+      - name: Bring an outdated branch up (app)
+        if: needs.decide.outputs.action == 'update' && env.WITH_APP == 'true' && !startsWith(needs.decide.outputs.branch, 'dependabot/')
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ needs.decide.outputs.pr }}
+        run: |
+          gh pr update-branch "$PR" --repo "$REPO" --rebase
+
+      # A Dependabot branch: a merge commit of the base marked `[dependabot skip]`, never a rebase. A rebase rewrites
+      # Dependabot's commit, and Dependabot then refuses every `@dependabot rebase` ("edited by someone other than
+      # Dependabot"); over a commit with the mark it still force-pushes. Nothing to merge (204) is fine.
+      - name: Bring a Dependabot branch up (app, merge commit)
+        if: needs.decide.outputs.action == 'update' && env.WITH_APP == 'true' && startsWith(needs.decide.outputs.branch, 'dependabot/')
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          BASE: ${{ needs.decide.outputs.base }}
+          BRANCH: ${{ needs.decide.outputs.branch }}
+        run: |
+          gh api "repos/$REPO/merges" -f base="$BRANCH" -f head="$BASE" -f commit_message="Merge $BASE into $BRANCH [dependabot skip]" > /dev/null
+
+      # Without the app: merge exactly the checked head, then the post-merge run — what a push to the default branch
+      # starts is dispatched here (a push with the workflow token starts nothing by itself).
+      - name: Merge and dispatch the post-merge run
+        if: needs.decide.outputs.action == 'merge' && env.WITH_APP != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR: ${{ needs.decide.outputs.pr }}
+          HEAD_SHA: ${{ needs.decide.outputs.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          POST_MERGE_WORKFLOWS: ${{ inputs.post_merge_workflows }}
+        run: |
+          set -euo pipefail
+          for wf in $POST_MERGE_WORKFLOWS; do
+            [[ "$wf" =~ ^[A-Za-z0-9._-]+\.ya?ml$ ]] || { echo "post_merge_workflows: $wf is no workflow file" >&2; exit 1; }
+          done
+          gh pr merge "$PR" --repo "$REPO" --squash --delete-branch --match-head-commit "$HEAD_SHA"
+          for wf in $POST_MERGE_WORKFLOWS; do
+            gh workflow run "$wf" --repo "$REPO" --ref "$DEFAULT_BRANCH"
+          done
+
+      # Release automation: after the merge dispatch release.yml — `vorbereiten` (Dependabot changed the image: patch
+      # release as a PR) or `taggen` (the release PR is merged: set the tag, the tag run builds).
+      - name: Dispatch the release automation
+        if: needs.decide.outputs.action == 'merge' && needs.decide.outputs.follow_up != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          FOLLOW_UP: ${{ needs.decide.outputs.follow_up }}
+          VERSION: ${{ needs.decide.outputs.version }}
+        run: |
+          gh workflow run release.yml --repo "$REPO" --ref "$DEFAULT_BRANCH" -f automatik="$FOLLOW_UP" -f version="$VERSION"
+
+      # Stacked pin PR: its commit came with this merge — the PR below goes, with its branch.
+      - name: Close the pin PR below (stacked)
+        if: needs.decide.outputs.action == 'merge' && needs.decide.outputs.superseded != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR: ${{ needs.decide.outputs.pr }}
+          BELOW: ${{ needs.decide.outputs.superseded }}
+        run: |
+          gh pr close "$BELOW" --repo "$REPO" --delete-branch --comment "Superseded by #$PR: it was stacked on this PR and carried its commit, and merged after this one lost its right of way: a draft, red or older than 6 h."
+
+      - name: Say why by hand
+        if: needs.decide.outputs.action == 'comment'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR: ${{ needs.decide.outputs.pr }}
+          REASON: ${{ needs.decide.outputs.reason }}
+        run: |
+          gh pr comment "$PR" --repo "$REPO" --body "⚠️ Not merged automatically: $REASON. Please review and merge by hand."
+
+      # Waiting period without a registry date: the label says that the PR waits on purpose. Adding it again is a
+      # no-op; the REST call creates a missing label.
+      - name: Mark the waiting period (label)
+        if: needs.decide.outputs.action == 'wait'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR: ${{ needs.decide.outputs.pr }}
+          REASON: ${{ needs.decide.outputs.reason }}
+        run: |
+          echo "$REASON"
+          gh api "repos/$REPO/issues/$PR/labels" -f "labels[]=waiting-period" > /dev/null
+
+      # Breaking release: the reason first, with the workflow token (`already_said` finds it and holds every later run),
+      # then the draft as the sign — with the app token if there is one. If the draft fails, this step is red and the
+      # comment still holds the PR.
+      - name: Hold a breaking release (draft)
+        if: needs.decide.outputs.action == 'hold'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ needs.decide.outputs.pr }}
+          REASON: ${{ needs.decide.outputs.reason }}
+        run: |
+          gh pr comment "$PR" --repo "$REPO" --body "⏸️ No auto-merge, held as a draft: $REASON. Risky releases are rolled out with a human. To release: take the PR out of the draft and merge it by hand. The auto-merge does not hold it again for this reason."
+          GH_TOKEN="${APP_TOKEN:-$GH_TOKEN}" gh pr ready "$PR" --repo "$REPO" --undo
+
+  confirm-merged:
+    # After a fast-forward: GitHub marks the PR as merged by itself once the base contains its head. Only then may the
+    # head branch go — deleted earlier, GitHub closes the PR unmerged. Read only; the deletion is `delete-branch`. A
+    # branch that is still the base of an open PR stays (GitHub would close that PR). Not merged in time: a warning,
+    # the branch stays.
+    needs: [decide, act]
+    if: needs.act.outputs.ff == 'success'
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      branch: ${{ steps.merged.outputs.branch }}
+    steps:
+      - name: PR shown as merged?
+        id: merged
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR: ${{ needs.decide.outputs.pr }}
+          HEAD_SHA: ${{ needs.decide.outputs.sha }}
+          BRANCH: ${{ needs.decide.outputs.branch }}
+        run: |
+          set -euo pipefail
+          [[ "$PR" =~ ^[0-9]+$ && -n "$BRANCH" ]] || { echo "::warning::no PR or branch from decide — branch stays"; exit 0; }
+          for _ in $(seq 1 12); do
+            P="$(gh api "repos/$REPO/pulls/$PR" -q '"\(.merged) \(.head.ref) \(.head.sha)"')" || P=""
+            if [ "$P" = "true $BRANCH $HEAD_SHA" ]; then
+              OPEN="$(gh api "repos/$REPO/pulls?state=open&base=$BRANCH&per_page=100" -q 'length')" || OPEN=""
+              if [ "$OPEN" != 0 ]; then echo "::warning::open PRs on $BRANCH as base: ${OPEN:-unreadable} — branch stays"; exit 0; fi
+              echo "#$PR merged by fast-forward — branch $BRANCH goes"
+              echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::warning::#$PR not shown as merged after 2 min (${P:-unreadable}) — branch $BRANCH stays"
+      - name: Load at failure
+        if: failure()
+        run: |
+          # >>> load note
+          fields=()
+          fields+=("runner=${RUNNER_NAME:-?}" "host=$(uname -n 2>/dev/null || echo '?')")
+          cpus=""
+          if read -r cpuset 2>/dev/null < /sys/fs/cgroup/cpuset.cpus.effective && [ -n "$cpuset" ]; then
+            cpus="$(awk -v s="$cpuset" 'BEGIN { n = split(s, t, ","); for (i = 1; i <= n; i++) c += (split(t[i], r, "-") == 2) ? r[2] - r[1] + 1 : 1; print c }')"
+          fi
+          [ -n "$cpus" ] || cpus="$(grep -c '^processor' /proc/cpuinfo 2>/dev/null)" || cpus='?'
+          cores_field="cores=$cpus"
+          [ -n "${CI_KERNE:-}" ] && cores_field+=" ci_cores=$CI_KERNE"
+          if read -r q p 2>/dev/null < /sys/fs/cgroup/cpu.max && [ "$q" != max ] && [ "${p:-0}" -gt 0 ] 2>/dev/null; then
+            cores_field+=" cpu_quota=$(awk -v q="$q" -v p="$p" 'BEGIN { printf "%.1f", q / p }')"
+          fi
+          fields+=("$cores_field")
+          if read -r l1 l5 l15 _ 2>/dev/null < /proc/loadavg; then fields+=("loadavg=$l1/$l5/$l15"); fi
+          for art in cpu memory io; do
+            z="$(grep -m1 '^some' "/proc/pressure/$art" 2>/dev/null)" || continue
+            a10="${z#*avg10=}"; a10="${a10%% *}"; a60="${z#*avg60=}"; a60="${a60%% *}"
+            fields+=("psi_${art/memory/mem}=$a10/$a60")
+          done
+          mem="$(awk '/^MemAvailable:/ { a = $2 } /^MemTotal:/ { t = $2 } END { if (a && t) printf "%d/%d", a / 1024, t / 1024 }' /proc/meminfo 2>/dev/null)"
+          [ -n "$mem" ] && fields+=("mem_free=${mem}MiB")
+          if [ -n "${GITHUB_EVENT_PATH:-}" ] && start="$(stat -c %Y "$GITHUB_EVENT_PATH" 2>/dev/null)"; then
+            d=$(( $(date +%s) - start )); fields+=("job=$((d / 60))m$((d % 60))s")
+          fi
+          line="load-at-failure: $(printf '%s · ' "${fields[@]}")"; line="${line% · }"
+          echo "$line"
+          echo "::notice title=load-at-failure::$line"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && ! { printf -- '- %s\n' "$line" >> "$GITHUB_STEP_SUMMARY"; } 2>/dev/null; then
+            echo "job summary not writable — the line is in the log and the annotation"
+          fi
+          exit 0
+          # <<< load note
+
+  delete-branch:
+    # Holds `contents: write` and therefore ONLY deletes the one branch `confirm-merged` named (plain ref form, checked
+    # in `decide`).
+    needs: confirm-merged
+    if: needs.confirm-merged.outputs.branch != ''
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Delete the head branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ needs.confirm-merged.outputs.branch }}
+        run: |
+          # Dependabot deletes its own branch right after the merge and may be faster: a branch that is already gone is
+          # the wanted result. Only that exact answer counts — "Reference does not exist (HTTP 422)" or a plain 404;
+          # every other error stays red.
+          OUT="$(gh api "repos/$REPO/git/refs/heads/$BRANCH" -X DELETE 2>&1)" && exit 0
+          case "$OUT" in
+            *"Reference does not exist (HTTP 422)"* | *"(HTTP 404)"*) echo "branch $BRANCH is already gone"; exit 0 ;;
+          esac
+          echo "$OUT"
+          exit 1
+
+  rebuild-check:
+    # Weekly rebuild: read only. The decision is `scripts/_release_automatik.py neubau` from the default branch of the
+    # calling repository (its own copy, the one its release.yml runs); the grype version comes from grype.Dockerfile of
+    # this repository at the pinned commit. No checkout action, it clones.
+    if: >
+      inputs.weekly_rebuild != 'off' && (
+      (github.event_name == 'schedule' && github.event.schedule != '41 */6 * * *') ||
+      (github.event_name == 'workflow_dispatch' && inputs.rebuild))
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+      pull-requests: read
+    outputs:
+      reason: ${{ steps.check.outputs.reason }}
+    steps:
+      - name: Base image moved or fixable High/Critical in the released image?
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          WORKFLOWS_REPO: ${{ job.workflow_repository }}
+          WORKFLOWS_SHA: ${{ job.workflow_sha }}
+          # Pull token for the registry of the repository's own images (private packages, `packages: read`), given to
+          # grype in its environment; other registries are read anonymously.
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ "$WORKFLOWS_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && "$WORKFLOWS_SHA" =~ ^[0-9a-f]{40}$ ]] \
+            || { echo "workflow repository or commit not readable" >&2; exit 1; }
+          GRYPE_IMAGE="$(gh api "repos/$WORKFLOWS_REPO/contents/grype.Dockerfile?ref=$WORKFLOWS_SHA" \
+            -H "Accept: application/vnd.github.raw" | sed -nE 's/^FROM (anchore\/grype:v[0-9.]+@sha256:[0-9a-f]{64})[[:space:]]*$/\1/p')"
+          [ -n "$GRYPE_IMAGE" ] || { echo "grype pin not readable from $WORKFLOWS_REPO grype.Dockerfile" >&2; exit 1; }
+          export GRYPE_IMAGE
+          src="$RUNNER_TEMP/src"
+          gh repo clone "$REPO" "$src" -- --depth 1 --branch "$GITHUB_REF_NAME" --quiet
+          GITHUB_REPOSITORY="$REPO" python3 "$src/scripts/_release_automatik.py" neubau --root "$src"
+      - name: Load at failure
+        if: failure()
+        run: |
+          # >>> load note
+          fields=()
+          fields+=("runner=${RUNNER_NAME:-?}" "host=$(uname -n 2>/dev/null || echo '?')")
+          cpus=""
+          if read -r cpuset 2>/dev/null < /sys/fs/cgroup/cpuset.cpus.effective && [ -n "$cpuset" ]; then
+            cpus="$(awk -v s="$cpuset" 'BEGIN { n = split(s, t, ","); for (i = 1; i <= n; i++) c += (split(t[i], r, "-") == 2) ? r[2] - r[1] + 1 : 1; print c }')"
+          fi
+          [ -n "$cpus" ] || cpus="$(grep -c '^processor' /proc/cpuinfo 2>/dev/null)" || cpus='?'
+          cores_field="cores=$cpus"
+          [ -n "${CI_KERNE:-}" ] && cores_field+=" ci_cores=$CI_KERNE"
+          if read -r q p 2>/dev/null < /sys/fs/cgroup/cpu.max && [ "$q" != max ] && [ "${p:-0}" -gt 0 ] 2>/dev/null; then
+            cores_field+=" cpu_quota=$(awk -v q="$q" -v p="$p" 'BEGIN { printf "%.1f", q / p }')"
+          fi
+          fields+=("$cores_field")
+          if read -r l1 l5 l15 _ 2>/dev/null < /proc/loadavg; then fields+=("loadavg=$l1/$l5/$l15"); fi
+          for art in cpu memory io; do
+            z="$(grep -m1 '^some' "/proc/pressure/$art" 2>/dev/null)" || continue
+            a10="${z#*avg10=}"; a10="${a10%% *}"; a60="${z#*avg60=}"; a60="${a60%% *}"
+            fields+=("psi_${art/memory/mem}=$a10/$a60")
+          done
+          mem="$(awk '/^MemAvailable:/ { a = $2 } /^MemTotal:/ { t = $2 } END { if (a && t) printf "%d/%d", a / 1024, t / 1024 }' /proc/meminfo 2>/dev/null)"
+          [ -n "$mem" ] && fields+=("mem_free=${mem}MiB")
+          if [ -n "${GITHUB_EVENT_PATH:-}" ] && start="$(stat -c %Y "$GITHUB_EVENT_PATH" 2>/dev/null)"; then
+            d=$(( $(date +%s) - start )); fields+=("job=$((d / 60))m$((d % 60))s")
+          fi
+          line="load-at-failure: $(printf '%s · ' "${fields[@]}")"; line="${line% · }"
+          echo "$line"
+          echo "::notice title=load-at-failure::$line"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && ! { printf -- '- %s\n' "$line" >> "$GITHUB_STEP_SUMMARY"; } 2>/dev/null; then
+            echo "job summary not writable — the line is in the log and the annotation"
+          fi
+          exit 0
+          # <<< load note
+
+  rebuild-dispatch:
+    # Holds `actions: write` and therefore ONLY runs `gh workflow run` — the same release path as after a Dependabot
+    # merge that changes the image (`vorbereiten`: patch release as a PR of the app).
+    needs: rebuild-check
+    if: needs.rebuild-check.outputs.reason != ''
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch the release automation (vorbereiten)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          REASON: ${{ needs.rebuild-check.outputs.reason }}
+        run: |
+          echo "reason: $REASON"
+          gh workflow run release.yml --repo "$REPO" --ref "$GITHUB_REF_NAME" -f automatik=vorbereiten -f version=""

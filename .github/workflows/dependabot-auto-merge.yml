@@ -1,0 +1,52 @@
+# Dependabot Auto-Merge of this repository: the caller of its own reusable workflow (`./`, the same commit as this file,
+# so the default branch decides about a PR — never the PR's own text).
+name: Dependabot Auto-Merge
+
+on:  # zizmor: ignore[dangerous-triggers] — no checkout, no PR code; origin checked per API
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+  pull_request:
+    types: [ready_for_review]
+  schedule:
+    - cron: "41 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      head_sha:
+        description: "Head (SHA) of an open PR to check again"
+        required: false
+        type: string
+      rebuild:
+        description: "Weekly rebuild check now (instead of a head)"
+        required: false
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: dependabot-auto-merge-${{ github.event.workflow_run.head_sha || github.event.pull_request.head.sha || inputs.head_sha || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  auto-merge:
+    permissions:
+      actions: write
+      checks: read
+      contents: write
+      packages: read
+      pull-requests: write
+    uses: ./.github/workflows/auto-merge.yml
+    with:
+      runner: ubuntu-latest
+      post_merge_workflows: "ci.yml"
+      app_client_id: ${{ vars.AUTOMERGE_APP_CLIENT_ID }}
+      weekly_rebuild: ${{ vars.WEEKLY_REBUILD }}
+      head_sha: ${{ inputs.head_sha }}
+      rebuild: ${{ inputs.rebuild == true }}
+      # --- per repo: start
+      required_workflows: "ci.yml"
+      auto_ecosystems: "github_actions docker"
+      # --- per repo: end
+    secrets:
+      AUTOMERGE_APP_KEY: ${{ secrets.AUTOMERGE_APP_KEY }}

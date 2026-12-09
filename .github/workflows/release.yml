@@ -1,0 +1,42 @@
+name: Release
+
+# A tag vX.Y.Z publishes the release notes. Callers pin the commit SHA of the tag, never the tag itself.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Tag matches VERSION and CHANGELOG
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="$(cat VERSION)"
+          test "v$version" = "$TAG" || { echo "tag $TAG != VERSION v$version"; exit 1; }
+          grep -q "^## \[$version\]" CHANGELOG.md || { echo "CHANGELOG has no $version"; exit 1; }
+
+      - name: Suite
+        run: ./scripts/check.sh
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          notes="$(awk -v v="## [${TAG#v}]" '$0 ~ "^## \\[" { p = (index($0, v) == 1) ; next } p' CHANGELOG.md)"
+          gh release create "$TAG" --verify-tag --title "$TAG" --notes "$notes
+          
+          Pin by commit SHA: \`$(git rev-parse HEAD)\`"

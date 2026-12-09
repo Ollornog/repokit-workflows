@@ -1,0 +1,75 @@
+# Regeln des Auto-Merge
+
+<a href="../docs/auto-merge.md">English</a> · <b>Deutsch</b>
+<br /><br />
+
+Was [`auto-merge.yml`](../.github/workflows/auto-merge.yml) selbst mergt, was es einem Menschen lässt, und warum.
+
+## Wann er läuft
+
+- Am Ende jedes Pflicht-Workflows (`workflow_run`): Wer zuletzt fertig wird, mergt, die anderen enden mit „waits
+  for …“.
+- Wenn ein PR den Entwurf verlässt (`pull_request` ready_for_review): Sein Kopf wird sofort geprüft.
+- Alle sechs Stunden (`schedule`): je offenem PR ein Lauf per `workflow_dispatch`, damit ein PR neu geprüft wird, wenn
+  sich nur die Welt geändert hat (der Standardzweig wurde grün, ein Check kam spät, die Zehn-Minuten-Frist lief ab).
+- Warum nicht `gh pr merge --auto`: Ein Merge mit dem Workflow-Token startet keinen Workflow auf dem Standardzweig. Mit
+  der GitHub App startet der Merge-Push sie; ohne App stößt der Workflow die Nachlauf-Workflows selbst an.
+
+## Was selbst mergt
+
+Ein PR mergt, sobald jeder Pflicht-Workflow für genau seinen Kopf grün gelaufen ist und GitHub ihn als mergebar zeigt,
+und:
+
+- **Dependabot:** alle Commits von Dependabot (oder der Nachzug-Merge-Commit der App), ein Ökosystem, das ein
+  Pflicht-Check abnimmt (`auto_ecosystems`), und bei GitHub Actions läuft jede gehobene Action in einem
+  Pflicht-Workflow auf dem PR (oder steht in `post_merge_verified`). Auch Majors mergen.
+- **Release-PR der App** (`app_pr: release`): Zweig `release/v<version>`, nur `release_files`. Nach dem Merge wird
+  `release.yml` angestoßen, um den Tag zu setzen.
+- **Pin-PR der App** (`app_pr: pin`): nur Pin-Zeilen von Abbildern mit `pin_prefix`, Inventar-Pins (`pin_lines`,
+  `pin_fragments`) und Release-Anhänge, deren Hashes zur SHA256SUMS des Release passen (`pin_attachments`).
+- **Doku-PR:** Zweig `docs/<thema>`, `doku/<thema>` oder `backlog`, Autor mit Schreibrecht, nur Markdown-Doku
+  (README/CHANGELOG in der Wurzel, `docs/`, `backlog/`, `i18n/`), und die hinzugefügten Zeilen sind nicht überwiegend
+  Deutsch, außer die Datei ist eine Übersetzung (`docs_language: de` erlaubt deutsche Doku).
+
+Ein Dependabot-PR, der `image_paths` berührt, stößt nach dem Merge `release.yml` mit `automatik=vorbereiten` an.
+
+## Was bei einem Menschen bleibt
+
+Der Workflow kommentiert einmal je Grund und lässt den PR liegen:
+
+- fremde Commits, ein Fork, ein Ökosystem oder eine Action, die kein Pflicht-Check abnimmt;
+- ein roter Pflicht-Workflow auf aktueller Basis (auf veralteter Basis zieht die App den Zweig erst nach);
+- ein verwaister Dependabot-PR (Dependabot sagt es selbst, oder kein Eintrag der `dependabot.yml` erzeugt den Zweig);
+- ein Bump dieses Workflow-Repos selbst;
+- ein Entwurf (ein Halt durch einen Menschen).
+
+## Bruch-Releases halten
+
+Ein Pin-PR wird mit Kommentar als Entwurf gehalten, wenn die Major-Version wechselt, wenn das Changelog der Quelle
+zwischen altem und neuem Tag einen Bruch erklärt (Breaking, Removed, Migrationshinweise, `BREAKING`) oder wenn davon
+etwas nicht lesbar ist. Den PR aus dem Entwurf nehmen gibt ihn frei; derselbe Grund hält ihn nicht noch einmal.
+
+## Wartezeit ohne Registry-Datum
+
+Dependabot überspringt seine Wartezeit bei Registries ohne Veröffentlichungsdatum. Ein Docker-PR mit so einem Abbild
+mergt erst, wenn die erste Sichtung des Abbilds (über Dependabots PRs der letzten 14 Tage) mindestens die Wartezeit alt
+ist; bis dahin trägt er das Label `waiting-period`.
+
+## Gestapelte Pin-PRs
+
+Ein Pin-PR, der auf einem jüngeren, grünen Pin-PR ohne Entwurf steht, wartet auf ihn; verliert der untere PR seinen
+Vorrang (Entwurf, rot, älter als 6 h), mergt der obere und schließt ihn.
+
+## Merge-Weg
+
+Mit App wird ein PR, der genau ein Commit über der Basis liegt, per Fast-Forward gemergt (die Basis trägt dann genau den
+Commit, den die PR-CI geprüft hat); sonst Squash. Der Kopf-Zweig wird erst gelöscht, wenn GitHub den PR als gemergt
+zeigt.
+
+## Wöchentlicher Neubau
+
+Mit einem zweiten Zeitplan im Aufrufer ruft `rebuild-check` das `scripts/_release_automatik.py neubau` des aufrufenden
+Repos auf und stößt ein Patch-Release an, wenn sich das Basis-Abbild bewegt hat oder das veröffentlichte Abbild einen
+behebbaren High/Critical-Befund hat. Abschalten mit der Repo-Variable `WEEKLY_REBUILD=off`.
+
+<br /><br />

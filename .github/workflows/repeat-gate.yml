@@ -1,0 +1,101 @@
+# Gate of the nightly repeat run — a reusable workflow.
+#
+# The caller (`.github/workflows/nightly-repeat.yml`, written by repokit) runs its own CI workflow twice in a row on the
+# default branch and compares the results with repeat-compare.yml. Its two calls stay in the caller: `uses:` of a job
+# takes no expression, and a `./` path in this file would name this repository.
+#
+# Only when needed: a scheduled run starts the two passes only if the default branch has a commit the last green run
+# of the caller did not see (github.sha against the head_sha of its last successful run). Started by hand
+# (workflow_dispatch) it always runs.
+name: repeat-gate
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: "Runner label: ubuntu-latest (public repositories) or self-hosted (private)"
+        type: string
+        default: ubuntu-latest
+    outputs:
+      run:
+        description: "true if the two passes should run"
+        value: ${{ jobs.gate.outputs.run }}
+
+permissions: {}
+
+jobs:
+  gate:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      run: ${{ steps.news.outputs.run }}
+    steps:
+      - name: Is there anything new since the last green run?
+        id: news
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          # The caller's workflow file: its last green run is the reference.
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" != schedule ]]; then
+            echo "Started by hand ($EVENT_NAME): runs always."
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          FILE="${WORKFLOW_REF%%@*}"; FILE="${FILE##*/}"
+          [[ "$FILE" =~ ^[A-Za-z0-9._-]+\.ya?ml$ ]] || { echo "workflow file not readable: $FILE" >&2; exit 1; }
+          response="$(curl -fsS --retry 3 --retry-delay 5 \
+            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "${GITHUB_API_URL:-https://api.github.com}/repos/$REPO/actions/workflows/$FILE/runs?branch=$BRANCH&status=success&per_page=1")"
+          last_sha="$(jq -r '.workflow_runs[0].head_sha // ""' <<< "$response")"
+          if [[ -n "$last_sha" && "$last_sha" == "$SHA" ]]; then
+            echo "Nothing new: the last green run of $FILE saw $SHA already."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "New since the last green run (${last_sha:-none}): the two passes start on $SHA."
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Load at failure
+        if: failure()
+        run: |
+          # >>> load note
+          fields=()
+          fields+=("runner=${RUNNER_NAME:-?}" "host=$(uname -n 2>/dev/null || echo '?')")
+          cpus=""
+          if read -r cpuset 2>/dev/null < /sys/fs/cgroup/cpuset.cpus.effective && [ -n "$cpuset" ]; then
+            cpus="$(awk -v s="$cpuset" 'BEGIN { n = split(s, t, ","); for (i = 1; i <= n; i++) c += (split(t[i], r, "-") == 2) ? r[2] - r[1] + 1 : 1; print c }')"
+          fi
+          [ -n "$cpus" ] || cpus="$(grep -c '^processor' /proc/cpuinfo 2>/dev/null)" || cpus='?'
+          cores_field="cores=$cpus"
+          [ -n "${CI_KERNE:-}" ] && cores_field+=" ci_cores=$CI_KERNE"
+          if read -r q p 2>/dev/null < /sys/fs/cgroup/cpu.max && [ "$q" != max ] && [ "${p:-0}" -gt 0 ] 2>/dev/null; then
+            cores_field+=" cpu_quota=$(awk -v q="$q" -v p="$p" 'BEGIN { printf "%.1f", q / p }')"
+          fi
+          fields+=("$cores_field")
+          if read -r l1 l5 l15 _ 2>/dev/null < /proc/loadavg; then fields+=("loadavg=$l1/$l5/$l15"); fi
+          for art in cpu memory io; do
+            z="$(grep -m1 '^some' "/proc/pressure/$art" 2>/dev/null)" || continue
+            a10="${z#*avg10=}"; a10="${a10%% *}"; a60="${z#*avg60=}"; a60="${a60%% *}"
+            fields+=("psi_${art/memory/mem}=$a10/$a60")
+          done
+          mem="$(awk '/^MemAvailable:/ { a = $2 } /^MemTotal:/ { t = $2 } END { if (a && t) printf "%d/%d", a / 1024, t / 1024 }' /proc/meminfo 2>/dev/null)"
+          [ -n "$mem" ] && fields+=("mem_free=${mem}MiB")
+          if [ -n "${GITHUB_EVENT_PATH:-}" ] && start="$(stat -c %Y "$GITHUB_EVENT_PATH" 2>/dev/null)"; then
+            d=$(( $(date +%s) - start )); fields+=("job=$((d / 60))m$((d % 60))s")
+          fi
+          line="load-at-failure: $(printf '%s · ' "${fields[@]}")"; line="${line% · }"
+          echo "$line"
+          echo "::notice title=load-at-failure::$line"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && ! { printf -- '- %s\n' "$line" >> "$GITHUB_STEP_SUMMARY"; } 2>/dev/null; then
+            echo "job summary not writable — the line is in the log and the annotation"
+          fi
+          exit 0
+          # <<< load note

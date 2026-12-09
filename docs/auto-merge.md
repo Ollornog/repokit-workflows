@@ -1,0 +1,73 @@
+# Auto-merge rules
+
+<b>English</b> · <a href="../i18n/auto-merge.de.md">Deutsch</a>
+<br /><br />
+
+What [`auto-merge.yml`](../.github/workflows/auto-merge.yml) merges, what it leaves to a human, and why.
+
+## When it runs
+
+- At the end of every required workflow (`workflow_run`): whoever finishes last merges, the others end with "waits
+  for …".
+- When a PR leaves the draft state (`pull_request` ready_for_review): its head is checked at once.
+- Every six hours (`schedule`): one `workflow_dispatch` run per open PR, so that a PR is checked again when only the
+  world changed (the default branch turned green, a late check reported, the ten-minute deadline ran out).
+- Why not `gh pr merge --auto`: a merge with the workflow token starts no workflow on the default branch. With the
+  GitHub App the merge push starts them; without it the workflow dispatches the post-merge workflows itself.
+
+## What merges by itself
+
+A PR merges once every required workflow ran green for exactly its head and GitHub shows it as mergeable, and:
+
+- **Dependabot:** all commits from Dependabot (or the app's catch-up merge commit), an ecosystem that a required check
+  verifies (`auto_ecosystems`), and for GitHub Actions every updated action runs in a required workflow on the PR (or
+  is listed in `post_merge_verified`). Majors merge too.
+- **Release PR of the app** (`app_pr: release`): branch `release/v<version>`, only `release_files`. After the merge
+  `release.yml` is dispatched to set the tag.
+- **Pin PR of the app** (`app_pr: pin`): only image pin lines with `pin_prefix`, inventory pins (`pin_lines`,
+  `pin_fragments`) and release attachments whose hashes match the release's SHA256SUMS (`pin_attachments`).
+- **Docs PR:** branch `docs/<topic>`, `doku/<topic>` or `backlog`, author with write access, only Markdown docs (root
+  README/CHANGELOG, `docs/`, `backlog/`, `i18n/`), and the added lines are not mostly German unless the file is a
+  translation (`docs_language: de` allows German docs).
+
+A Dependabot PR that touches `image_paths` dispatches `release.yml` with `automatik=vorbereiten` after the merge.
+
+## What stays with a human
+
+The workflow comments once per reason and leaves the PR:
+
+- foreign commits, a fork, an ecosystem or an action no required check verifies;
+- a red required workflow on the current base (on an outdated base the app brings the branch up first);
+- an orphaned Dependabot PR (Dependabot said so, or no entry of `dependabot.yml` creates the branch);
+- a bump of this workflow repository itself;
+- a draft (a hold by a human).
+
+## Holding breaking releases
+
+A pin PR is held as a draft with a comment when the major version changes, when the source's changelog declares a break
+between the old and the new tag (Breaking, Removed, migration notes, `BREAKING`), or when anything of it cannot be read.
+Taking the PR out of the draft releases it; the same reason does not hold it again.
+
+## Waiting period without a registry date
+
+Dependabot skips its cooldown for registries without a publication date. A docker PR with such an image merges only when
+the first sighting of the image (across Dependabot's PRs of the last 14 days) is at least the cooldown old; until then it
+carries the label `waiting-period`.
+
+## Stacked pin PRs
+
+A pin PR stacked on a younger, green, non-draft pin PR waits for it; when the PR below loses its right of way (draft,
+red, older than 6 h) the stacked one merges and closes it.
+
+## Merge way
+
+With the app, a PR that is exactly one commit on top of the base is merged by fast-forward (the base then carries the
+very commit the PR CI checked); otherwise squash. The head branch is deleted only after GitHub shows the PR as merged.
+
+## Weekly rebuild
+
+With a second schedule in the wrapper, `rebuild-check` runs the calling repository's
+`scripts/_release_automatik.py neubau` and dispatches a patch release when the base image moved or the released image
+has a fixable High/Critical finding. Switch off with the repository variable `WEEKLY_REBUILD=off`.
+
+<br /><br />
