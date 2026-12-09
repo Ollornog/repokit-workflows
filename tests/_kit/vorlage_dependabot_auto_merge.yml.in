@@ -1,0 +1,57 @@
+# Dependabot Auto-Merge — the caller of the reusable workflow Ollornog/repokit-workflows (auto-merge.yml), built by
+# `repokit automerge` / `repokit sync`. Do not edit by hand: tests/_kit/automerge.py rebuilds it and compares.
+# Free per repo is the block between "per repo: start" and "per repo: end". The commit SHA of the `uses:` line is
+# raised by Dependabot (that bump is merged by a human, never by this workflow); `repokit sync` keeps it.
+# The rules (what merges by itself, what stays with a human) are in docs/auto-merge.md of that repository. Here stays
+# what a called workflow cannot take as input: the triggers (derived from the required workflows), the permissions
+# (the union of what its jobs need) and the concurrency group (one run per head).
+name: Dependabot Auto-Merge
+
+on:  # zizmor: ignore[dangerous-triggers] — no checkout, no PR code; origin checked per API
+  workflow_run:
+    workflows: @@WORKFLOWS@@
+    types: [completed]
+  pull_request:
+    types: [ready_for_review]
+  schedule:
+    - cron: "41 */6 * * *"
+@@NEUBAU_CRON@@
+  workflow_dispatch:
+    inputs:
+      head_sha:
+        description: "Head (SHA) of an open PR to check again"
+        required: false
+        type: string
+      rebuild:
+        description: "Weekly rebuild check now (instead of a head)"
+        required: false
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: dependabot-auto-merge-${{ github.event.workflow_run.head_sha || github.event.pull_request.head.sha || inputs.head_sha || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  auto-merge:
+    permissions:
+      actions: write
+      checks: read
+      contents: write
+      packages: read
+      pull-requests: write
+    uses: @@ZENTRAL@@
+    with:
+      runner: @@RUNNER@@
+      post_merge_workflows: "@@NACHLAUF@@"
+      app_client_id: ${{ vars.AUTOMERGE_APP_CLIENT_ID }}
+      weekly_rebuild: ${{ vars.WEEKLY_REBUILD }}
+      head_sha: ${{ inputs.head_sha }}
+      rebuild: ${{ inputs.rebuild == true }}
+      # --- per repo: start
+@@JE_REPO@@
+      # --- per repo: end
+    secrets:
+      AUTOMERGE_APP_KEY: ${{ secrets.AUTOMERGE_APP_KEY }}

@@ -242,10 +242,10 @@ def pin_patch(image: str, old: str, new: str, d1: str = "1" * 64, d2: str = "2" 
 DISTROLESS_PATCH = (
     "@@ -17,7 +17,7 @@ ARG TARGETOS=linux\n"
     " ARG TARGETARCH\n"
-    "-FROM registry.example/base/static:nonroot@sha256:aafe993665bf6200db38a02c11a9351e782a84b6a45e7f33b6695638c88e3931\n"
-    "+FROM registry.example/base/static:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5\n"
+    "-FROM registry.example/base/distroless:nonroot@sha256:abababababababababababababababababababababababababababababababab\n"
+    "+FROM registry.example/base/distroless:nonroot@sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\n"
     " LABEL org.opencontainers.image.title=\"app\" \\\n")
-DISTROLESS_IMAGE = "registry.example/base/static:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5"
+DISTROLESS_IMAGE = "registry.example/base/distroless:nonroot@sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
 HUB_PATCH = ("@@ -1,1 +1,1 @@\n-FROM --platform=$BUILDPLATFORM golang:1.27.3-alpine@sha256:" + "1" * 64 + " AS build\n"
              "+FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine@sha256:" + "2" * 64 + " AS build\n")
 # A group bump of an image with an explicit registry host.

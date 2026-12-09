@@ -5,6 +5,15 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+# Text-only changes (decided by the kit's scripts/_nur_text.sh) run only the hygiene suite, which includes the text
+# checks.
+if grund="$(scripts/_nur_text.sh)"; then
+  echo "$grund"
+  python3 tests/test_repo.py
+  exit 0
+fi
+echo "$grund"
+
 for tool in python3 bash jq yq docker; do
   command -v "$tool" >/dev/null || { echo "✗ $tool not found" >&2; exit 1; }
 done
