@@ -1,0 +1,1482 @@
+#!/usr/bin/env python3
+"""The decision of .github/workflows/auto-merge.yml, end to end, and the shape of its jobs.
+
+The `check` step of job `decide` is cut out of the workflow file and runs in real bash against a `gh` stand-in that
+serves fixtures (no network). The write job `act`, `confirm-merged` and `delete-branch` are tested as text (rights,
+conditions, the exact commands) and, where they hold a script, in bash. The values the wrapper passes as inputs are set
+as the environment variables of the step (REQUIRED_WORKFLOWS, AUTO_ECOSYSTEMS, ..., WORKFLOWS_REPO, APP_LOGIN).
+Time enters only through parameters or with margins of hours.
+
+Run from the repository root: `python3 tests/test_decide.py`.
+"""
+from __future__ import annotations
+
+import base64
+import datetime as dt
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _wf  # noqa: E402
+from _wf import APP, ENGLISH, GERMAN, HEAD, NOREPLY, Sandbox  # noqa: E402
+
+TEXT = _wf.text()
+SCRIPT = _wf.check_script(TEXT)
+HELPERS = _wf.helpers(TEXT)
+JOBS = _wf.jobs(TEXT)
+REPO = "O/repo"
+DBY = "version: 2\nupdates:\n  - package-ecosystem: pip\n    directory: /\n"
+LOOP_FROM = "for wf in $REQUIRED_WORKFLOWS; do\n  L="     # first lines of the loop over the required workflows
+
+
+def b64(s: str) -> str:
+    return base64.b64encode(s.encode()).decode()
+
+
+def good_compare(author: str, head: str = HEAD) -> dict:
+    return {"status": "ahead", "ahead_by": 1, "behind_by": 0, "commits": [
+        {"sha": head, "author": {"login": author}, "commit": {
+            "author": {"email": NOREPLY}, "committer": {"email": "noreply@github.com"}, "message": "x: y\n\nbody"}}]}
+
+
+def run_check(*, author="octo", branch="doku/x", base="main", private=True, draft=False, assoc="OWNER", files=None,
+              commits=None, comments=None, ci="success", ci_status="completed", merge="CLEAN", compare=None, dby=DBY,
+              open_prs=None, fixtures=None, env=None, yq=None, expect_rc=0, repo=REPO, pr=7, head=HEAD,
+              script=None, state="open") -> dict:
+    """One run of the `check` step. compare: None = a clean one-commit compare, False = the API fails, else a dict.
+    Returns the step outputs plus `log` (stdout and stderr), `summary` and `calls` (every gh call)."""
+    sb = Sandbox("check-")
+    try:
+        sb.fixture(f"repos/{repo}/commits/{head}/pulls", [{"number": pr}])
+        sb.fixture(f"repos/{repo}/pulls/{pr}", {
+            "user": {"login": author}, "head": {"ref": branch, "sha": head, "repo": {"full_name": repo}},
+            "base": {"ref": base, "repo": {"full_name": repo, "private": private}}, "state": state, "draft": draft,
+            "author_association": assoc})
+        if files is None:
+            files = [{"status": "modified", "filename": "README.md", "patch": ENGLISH}]
+        sb.fixture(f"repos/{repo}/pulls/{pr}/files", files)
+        sb.fixture(f"repos/{repo}/pulls/{pr}/commits", commits if commits is not None else [{"author": {"login": author}}])
+        sb.fixture(f"repos/{repo}/issues/{pr}/comments", comments or [])
+        sb.fixture(f"repos/{repo}/pulls?state=open&per_page=100", open_prs or [])
+        sb.fixture(f"repos/{repo}/contents/.github/dependabot.yml", {"content": b64(dby)})
+        if compare is None:
+            compare = good_compare(author, head)
+        if compare is not False:
+            sb.fixture(f"repos/{repo}/compare/{base}...{head}", compare)
+        sb.fixture(f"repos/{repo}/actions/runs", {"workflow_runs": [
+            {"path": f".github/workflows/{wf}", "created_at": "2026-11-25T00:00:00Z", "status": ci_status,
+             "conclusion": ci} for wf in ("ci.yml", "release.yml")]})
+        with open(os.path.join(sb.fx, "prview.json"), "w", encoding="utf-8") as fh:
+            json.dump({"state": "OPEN", "headRefOid": head, "mergeStateStatus": merge, "statusCheckRollup": []}, fh)
+        for path, data in (fixtures or {}).items():
+            sb.fixture(path, data)
+        if yq is not None:
+            sb.yq(yq)
+        run_env = sb.env(**{"REPO": repo, "HEAD_SHA": head, **(env or {})})
+        p = sb.run(script or SCRIPT, run_env)
+        if p.returncode != expect_rc:
+            raise AssertionError(f"exit {p.returncode}, wanted {expect_rc}\n{p.stdout}{p.stderr}")
+        out = sb.outputs()
+        out["log"] = p.stdout + p.stderr
+        out["summary"] = sb.read("summary")
+        out["calls"] = sb.read("calls")
+        out["rc"] = str(p.returncode)
+        return out
+    finally:
+        sb.cleanup()
+
+
+class CheckCase(unittest.TestCase):
+    def assertAction(self, out: dict, action: str, reason: str | None = None):
+        self.assertEqual(out.get("action", ""), action, out["log"])
+        if reason is not None:
+            self.assertEqual(out.get("reason", ""), reason, out["log"])
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# docs fast lane
+# ---------------------------------------------------------------------------------------------------------------
+class DocsFastLaneTest(CheckCase):
+    """Docs PRs: author with write access, only docs, language rule, drafts and the switch `docs_pr: off`."""
+
+    def test_pure_docs_pr_merges(self):
+        self.assertAction(run_check(), "merge")
+        self.assertAction(run_check(branch="docs/x"), "merge")
+        self.assertAction(run_check(branch="backlog", files=[
+            {"status": "added", "filename": "backlog/T-9-x.md", "patch": ENGLISH},
+            {"status": "modified", "filename": "docs/a.md", "patch": ENGLISH},
+            {"status": "removed", "filename": "docs/old.md"}]), "merge")
+        # The German translation may be German.
+        self.assertAction(run_check(files=[{"status": "modified", "filename": "README.de.md", "patch": GERMAN},
+                                           {"status": "modified", "filename": "README.md", "patch": ENGLISH}]), "merge")
+
+    def test_code_in_a_docs_pr_does_not_merge(self):
+        for f in ("scripts/check.sh", ".github/workflows/ci.yml", "SKILL.md", "templates/x.md", "tests/x/README.md"):
+            out = run_check(files=[{"status": "modified", "filename": "README.md", "patch": ENGLISH},
+                                   {"status": "modified", "filename": f, "patch": ENGLISH}])
+            self.assertAction(out, "comment")
+            self.assertIn(f"docs branch doku/x changes more than docs ({f})", out["reason"], f)
+        out = run_check(files=[{"status": "renamed", "filename": "docs/a.md", "previous_filename": "roles/x/a.md",
+                                "patch": ENGLISH}])
+        self.assertAction(out, "comment")
+        self.assertIn("roles/x/a.md", out["reason"])
+
+    def test_language_rule(self):
+        out = run_check(files=[{"status": "modified", "filename": "docs/a.md", "patch": GERMAN}])
+        self.assertAction(out, "comment")
+        self.assertIn("language rule: docs/a.md", out["reason"])
+        # No readable diff (too large for the API): no auto-merge.
+        out = run_check(files=[{"status": "modified", "filename": "docs/a.md"}])
+        self.assertAction(out, "comment")
+        self.assertIn("not readable", out["reason"])
+
+    def test_german_docs_with_the_switch(self):
+        """`docs_language: de` lets a German docs PR merge; without it, or with another value, it does not."""
+        german = [{"status": "modified", "filename": "README.md", "patch": GERMAN},
+                  {"status": "added", "filename": "docs/new.md", "patch": GERMAN},
+                  {"status": "modified", "filename": "CHANGELOG.md", "patch": GERMAN}]
+        self.assertAction(run_check(files=german, env={"DOCS_LANGUAGE": "de"}), "merge")
+        out = run_check(files=german)
+        self.assertAction(out, "comment")
+        self.assertIn("language rule: README.md", out["reason"])
+        # "en" is no valid value of the input: the wrapper is wrong, the step stops.
+        out = run_check(files=german, env={"DOCS_LANGUAGE": "en"}, expect_rc=1)
+        self.assertIn("docs_language: only de", out["log"])
+        # The backlog stays English even with the switch.
+        out = run_check(branch="backlog", env={"DOCS_LANGUAGE": "de"}, files=[
+            {"status": "modified", "filename": "docs/a.md", "patch": GERMAN},
+            {"status": "added", "filename": "backlog/T-9-x.md", "patch": GERMAN}])
+        self.assertAction(out, "comment")
+        self.assertIn("language rule: backlog/T-9-x.md", out["reason"])
+        # The switch frees the language only: code in the PR still blocks, an unreadable backlog diff too.
+        out = run_check(env={"DOCS_LANGUAGE": "de"}, files=[
+            {"status": "modified", "filename": "docs/a.md", "patch": GERMAN},
+            {"status": "modified", "filename": "scripts/check.sh", "patch": ENGLISH}])
+        self.assertAction(out, "comment")
+        self.assertIn("changes more than docs (scripts/check.sh)", out["reason"])
+        out = run_check(env={"DOCS_LANGUAGE": "de"}, files=[{"status": "modified", "filename": "backlog/T-1.md"}])
+        self.assertAction(out, "comment")
+        self.assertIn("not readable", out["reason"])
+
+    def test_draft_foreign_author_and_switched_off(self):
+        self.assertAction(run_check(draft=True), "nothing", "draft, no auto-merge")
+        # A draft is a hold by a human, for every kind of PR: a Dependabot PR stands in for all of them.
+        self.assertAction(run_check(draft=True, author="dependabot[bot]", branch="dependabot/pip/x"), "nothing",
+                          "draft, no auto-merge")
+        out = run_check(assoc="CONTRIBUTOR")
+        self.assertAction(out, "comment")
+        self.assertIn("without write access", out["reason"])
+        self.assertAction(run_check(env={"DOCS_PR": "off"}), "nothing")
+        self.assertAction(run_check(branch="feat/x"), "nothing")
+
+    def test_docs_pr_waits_for_green(self):
+        self.assertAction(run_check(ci_status="in_progress"), "nothing", "waits for ci.yml")
+        out = run_check(ci="failure")
+        self.assertAction(out, "comment")
+        self.assertIn("required workflow ci.yml is red", out["reason"])
+        self.assertAction(run_check(merge="DIRTY"), "nothing", "conflict — bring the branch up to main")
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# input checks and origin
+# ---------------------------------------------------------------------------------------------------------------
+class OriginAndInputsTest(CheckCase):
+    def test_a_wrong_wrapper_stops_the_step_before_any_api_call(self):
+        for env, text in (({"REQUIRED_WORKFLOWS": "ci.yml; rm"}, "required_workflows: ci.yml;"),
+                          ({"REQUIRED_WORKFLOWS": ""}, "required_workflows is empty"),
+                          ({"DOCS_PR": "on"}, "docs_pr: only off"), ({"APP_PR": "all"}, "app_pr: only release or pin")):
+            out = run_check(env=env, expect_rc=1)
+            self.assertIn("wrong input of the wrapper", out["log"])
+            self.assertIn(text, out["log"])
+            self.assertEqual(out["calls"], "", "no gh call before the inputs are checked")
+            self.assertNotIn("action", out)
+
+    def test_no_valid_head_ends_quietly(self):
+        out = run_check(env={"HEAD_SHA": "main"}, head=HEAD)
+        self.assertAction(out, "nothing", "no valid head")
+        self.assertEqual(out["calls"], "")
+
+    def test_state_and_head_checks(self):
+        self.assertAction(run_check(state="closed"), "nothing", "PR not open")
+        out = run_check(env={"HEAD_SHA": "b" * 40}, head="b" * 40, fixtures={
+            f"repos/{REPO}/pulls/7": {"user": {"login": "octo"}, "head": {"ref": "doku/x", "sha": HEAD,
+                                                                           "repo": {"full_name": REPO}},
+                                      "base": {"ref": "main", "repo": {"full_name": REPO, "private": True}},
+                                      "state": "open", "draft": False, "author_association": "OWNER"}})
+        self.assertAction(out, "nothing", "head moved since the run")
+
+    def test_fork_stops_with_an_error(self):
+        out = run_check(expect_rc=1, fixtures={
+            f"repos/{REPO}/pulls/7": {"user": {"login": "octo"}, "head": {"ref": "doku/x", "sha": HEAD,
+                                                                           "repo": {"full_name": "fork/repo"}},
+                                      "base": {"ref": "main", "repo": {"full_name": REPO, "private": True}},
+                                      "state": "open", "draft": False, "author_association": "OWNER"}})
+        self.assertIn("fork, stop", out["log"])
+
+    def test_foreign_author_is_no_case(self):
+        out = run_check(author="stranger", branch="fix/x")
+        self.assertAction(out, "nothing")
+        self.assertIn("author is not Dependabot", out["reason"])
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# bump of the shared workflows
+# ---------------------------------------------------------------------------------------------------------------
+BUMP_NAME = "Ollornog/repokit-workflows/.github/workflows/auto-merge.yml"
+
+
+def dependabot_commit(*names: str, update_type: str = "version-update:semver-patch") -> list[dict]:
+    body = "".join(f"- dependency-name: {n}\n  dependency-version: 2.0.0\n  update-type: {update_type}\n" for n in names)
+    return [{"author": {"login": "dependabot[bot]"}, "commit": {"message": f"Bump x\n\n---\nupdated-dependencies:\n{body}"}}]
+
+
+class BumpOfTheSharedWorkflowsTest(CheckCase):
+    ENV = {"WORKFLOWS_REPO": "Ollornog/repokit-workflows", "AUTO_ECOSYSTEMS": "github_actions pip"}
+    GA_YQ = {"updates": [{"package-ecosystem": "github-actions", "directory": "/"}]}
+    GA_DBY = "version: 2\nupdates:\n  - package-ecosystem: github-actions\n    directory: /\n"
+
+    def bump(self, names=(BUMP_NAME,), env=None, comments=None):
+        return run_check(author="dependabot[bot]", branch="dependabot/github_actions/x-2.0.0", commits=dependabot_commit(*names),
+                         env={**self.ENV, **(env or {})}, comments=comments, yq=self.GA_YQ, dby=self.GA_DBY)
+
+    def test_a_bump_of_the_workflow_file_is_accompanied_not_merged(self):
+        out = self.bump()
+        self.assertAction(out, "comment")
+        self.assertIn("bump of the shared workflows", out["reason"])
+        self.assertIn("Ollornog/repokit-workflows", out["reason"])
+        self.assertEqual(out["merge_way"], "squash")
+        self.assertNotIn("merge way:", out["log"], "no merge way is decided for a PR that is never merged")
+
+    def test_a_bump_of_the_repository_itself_counts_too(self):
+        self.assertAction(self.bump(names=("Ollornog/repokit-workflows",)), "comment")
+        self.assertAction(self.bump(names=("actions/checkout", BUMP_NAME)), "comment")
+
+    def test_said_once(self):
+        reason = self.bump()["reason"]
+        said = [{"user": {"login": "github-actions[bot]"},
+                 "body": f"⚠️ Not merged automatically: {reason}. Please review and merge by hand."}]
+        out = self.bump(comments=said)
+        self.assertAction(out, "nothing")
+        self.assertIn("already commented", out["reason"])
+        # A comment by someone else is no answer.
+        other = [{"user": {"login": "octo"}, "body": said[0]["body"]}]
+        self.assertAction(self.bump(comments=other), "comment")
+
+    def test_the_bump_is_found_before_the_ecosystem_check(self):
+        out = self.bump(env={"AUTO_ECOSYSTEMS": "pip"})
+        self.assertAction(out, "comment")
+        self.assertIn("bump of the shared workflows", out["reason"])
+
+    def test_other_names_and_a_longer_name_are_no_bump(self):
+        for names in (("actions/checkout",), ("Ollornog/repokit-workflows-other/.github/workflows/auto-merge.yml",),
+                      ("someone/repokit-workflows/.github/workflows/auto-merge.yml",)):
+            out = run_check(author="dependabot[bot]", branch="dependabot/pip/requests-2.0.0",
+                            commits=dependabot_commit(*names), env=self.ENV)
+            self.assertAction(out, "merge", None)
+            self.assertNotIn("bump of the shared workflows", out.get("reason", ""), names)
+
+    def test_without_workflows_repo_nothing_counts_as_a_bump(self):
+        out = run_check(author="dependabot[bot]", branch="dependabot/pip/requests-2.0.0",
+                        commits=dependabot_commit(BUMP_NAME), env={**self.ENV, "WORKFLOWS_REPO": ""})
+        self.assertAction(out, "merge")
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Dependabot PRs
+# ---------------------------------------------------------------------------------------------------------------
+DB_COMMIT = {"sha": "d" * 40, "author": {"login": "dependabot[bot]"}, "parents": [{"sha": "c" * 40}],
+             "commit": {"message": "Bump requests from 2.32.5 to 2.32.6\n\n---\nupdated-dependencies:\n"
+                        "- dependency-name: requests\n  update-type: version-update:semver-patch\n"}}
+BASE_SHA = "b" * 40
+
+
+def catch_up(**change) -> dict:
+    c = {"sha": "e" * 40, "author": {"login": APP}, "parents": [{"sha": "d" * 40}, {"sha": BASE_SHA}],
+         "commit": {"message": "Merge main into dependabot/pip/requests-2.32.6 [dependabot skip]"}}
+    c.update(change)
+    return c
+
+
+class DependabotTest(CheckCase):
+    BRANCH = "dependabot/pip/requests-2.32.6"
+
+    def run_db(self, commits, status="ahead", **kw):
+        fixtures = {f"repos/{REPO}/compare/{BASE_SHA}...main": {"status": status}}
+        fixtures.update(kw.pop("fixtures", {}))
+        kw.setdefault("branch", self.BRANCH)
+        return run_check(author="dependabot[bot]", commits=commits, fixtures=fixtures, **kw)
+
+    def test_a_major_merges_as_before(self):
+        """The break check is only for pin PRs of the app; a Dependabot major merges (the update type only goes to the log)."""
+        out = self.run_db(dependabot_commit("requests", update_type="version-update:semver-major"),
+                          branch="dependabot/pip/requests-3.0.0")
+        self.assertAction(out, "merge", "")
+        self.assertIn("update-type: version-update:semver-major", out["log"])
+        self.assertIn('if [ "$KIND" = pin ] && [ -n "${PATCHES:-}" ]; then\n  BREAK="$(check_break)"', SCRIPT)
+
+    def test_the_catch_up_of_the_app_is_no_foreign_commit(self):
+        """The app's merge commit of the base (author the app, two parents, `[dependabot skip]`, second parent on the
+        base) passes the check for foreign commits; everything else that is not Dependabot's still holds the PR."""
+        out = self.run_db([DB_COMMIT, catch_up()])
+        self.assertAction(out, "merge", "")
+        for status in ("identical", "ahead"):
+            self.assertAction(self.run_db([DB_COMMIT, catch_up()], status=status), "merge")
+        # The case of the mark does not matter.
+        self.assertAction(self.run_db([DB_COMMIT, catch_up(commit={"message": "Merge main [Dependabot Skip]"})]), "merge")
+        foreign = "commits that do not come from Dependabot"
+        cases = {
+            "human merge commit": catch_up(author={"login": "octo"}),
+            "app commit without the mark": catch_up(commit={"message": "Merge main into x"}),
+            "app commit with one parent": catch_up(parents=[{"sha": "d" * 40}]),
+            "app commit with three parents": catch_up(parents=[{"sha": "d" * 40}, {"sha": BASE_SHA}, {"sha": "f" * 40}]),
+            "mark of another bot": catch_up(commit={"message": "Merge main [skip ci]"}),
+            "no author": catch_up(author=None),
+        }
+        for name, c in cases.items():
+            with self.subTest(name):
+                self.assertAction(self.run_db([DB_COMMIT, c]), "comment", foreign)
+        # The second parent is not on the base: the merge brings in more than the base.
+        for status in ("behind", "diverged"):
+            out = self.run_db([DB_COMMIT, catch_up()], status=status)
+            self.assertAction(out, "comment")
+            self.assertIn("the app's catch-up brings more than main", out["reason"], status)
+        # An unreadable compare (no fixture, an API error): never through.
+        out = run_check(author="dependabot[bot]", branch=self.BRANCH, commits=[DB_COMMIT, catch_up()])
+        self.assertAction(out, "comment")
+        # A second parent that is no SHA.
+        out = self.run_db([DB_COMMIT, catch_up(parents=[{"sha": "d" * 40}, {"sha": "main"}])])
+        self.assertAction(out, "comment", foreign)
+
+    def test_bring_up_names_base_and_branch(self):
+        """BEHIND with the app: `act` gets base and head branch for the merge commit."""
+        out = self.run_db([DB_COMMIT], merge="BEHIND")
+        self.assertEqual((out["action"], out["reason"], out["base"], out["branch"]),
+                         ("update", "branch outdated", "main", self.BRANCH), out["log"])
+        out = self.run_db([DB_COMMIT], merge="BEHIND", env={"WITH_APP": "false"})
+        self.assertEqual((out["action"], out["base"], out["branch"]), ("nothing", "", ""), out["log"])
+        self.assertIn("without the app nobody brings it up", out["reason"])
+
+    def test_red_on_an_outdated_base_is_brought_up_with_the_app(self):
+        behind = good_compare("dependabot[bot]")
+        behind["behind_by"] = 3
+        out = self.run_db([DB_COMMIT], ci="failure", compare=behind)
+        self.assertEqual((out["action"], out["base"], out["branch"]), ("update", "main", self.BRANCH), out["log"])
+        self.assertIn("required workflow ci.yml is red (failure) on an outdated base (3 commits behind main)", out["reason"])
+        out = self.run_db([DB_COMMIT], ci="failure", compare=behind, env={"WITH_APP": "false"})
+        self.assertAction(out, "comment")
+        self.assertIn("@dependabot rebase", out["reason"])
+        out = self.run_db([DB_COMMIT], ci="failure")
+        self.assertAction(out, "comment")
+        self.assertNotIn("outdated base", out["reason"])
+
+    def test_the_ecosystem_must_be_verified_by_a_required_check(self):
+        out = self.run_db(dependabot_commit("requests"), env={"AUTO_ECOSYSTEMS": "github_actions"})
+        self.assertAction(out, "comment", 'no required check verifies "pip"')
+
+    def test_the_image_dispatches_the_release_automation(self):
+        files = [{"status": "modified", "filename": "requirements.txt"}]
+        out = self.run_db(dependabot_commit("requests"), files=files, env={"IMAGE_PATHS": "Dockerfile requirements*.txt"})
+        self.assertEqual((out["action"], out["follow_up"]), ("merge", "vorbereiten"), out["log"])
+        out = self.run_db(dependabot_commit("requests"), files=[{"status": "modified", "filename": "docs/a.md"}],
+                          env={"IMAGE_PATHS": "Dockerfile requirements*.txt"})
+        self.assertEqual((out["action"], out["follow_up"]), ("merge", ""), out["log"])
+
+    def test_orphaned_branches_are_not_merged(self):
+        gave_up = [{"user": {"login": "dependabot[bot]"}, "body": "The dependabot.yml entry that created this PR has been "
+                    "deleted so this PR can't be rebased. Please close the PR."}]
+        out = self.run_db(dependabot_commit("requests"), comments=gave_up)
+        self.assertAction(out, "comment")
+        self.assertIn("orphaned: Dependabot no longer maintains this PR", out["reason"])
+        out = self.run_db(dependabot_commit("requests"), yq={"updates": [{"package-ecosystem": "uv", "directory": "/"}]},
+                          dby="version: 2\nupdates:\n  - package-ecosystem: uv\n    directory: /\n")
+        self.assertAction(out, "comment")
+        self.assertIn("orphaned: no entry in .github/dependabot.yml on main creates the branch", out["reason"])
+
+    def test_actions_only_with_every_updated_action_in_a_required_workflow(self):
+        ga_dby = "version: 2\nupdates:\n  - package-ecosystem: github-actions\n    directory: /\n"
+        # yq is a stand-in that prints one JSON document: the dependabot.yml; the workflows are then read with the same
+        # document and no `uses`, so no updated action is found in a required workflow.
+        out = run_check(author="dependabot[bot]", branch="dependabot/github_actions/actions/checkout-7.0.1",
+                        commits=dependabot_commit("actions/checkout"), dby=ga_dby,
+                        yq={"updates": [{"package-ecosystem": "github-actions", "directory": "/"}]},
+                        fixtures={f"repos/{REPO}/contents/.github/workflows/ci.yml?ref={HEAD}": {"content": b64("x: 1\n")},
+                                  f"repos/{REPO}/contents/.github/workflows/release.yml?ref={HEAD}": {"content": b64("x: 1\n")}})
+        self.assertAction(out, "comment", 'action "actions/checkout" runs in no required workflow on the PR')
+        # An action that is only verified after the merge is let through when the wrapper says so.
+        out = run_check(author="dependabot[bot]", branch="dependabot/github_actions/actions/checkout-7.0.1",
+                        commits=dependabot_commit("actions/checkout"), dby=ga_dby, env={"POST_MERGE_VERIFIED": "actions/checkout"},
+                        yq={"updates": [{"package-ecosystem": "github-actions", "directory": "/"}]},
+                        fixtures={f"repos/{REPO}/contents/.github/workflows/ci.yml?ref={HEAD}": {"content": b64("x: 1\n")},
+                                  f"repos/{REPO}/contents/.github/workflows/release.yml?ref={HEAD}": {"content": b64("x: 1\n")}})
+        self.assertAction(out, "merge")
+        self.assertIn('action "actions/checkout": verified after the merge', out["log"])
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# fast-forward
+# ---------------------------------------------------------------------------------------------------------------
+class MergeWayStepTest(CheckCase):
+    """The merge way (fast-forward or squash) decided by the whole step."""
+
+    def test_flow_ff(self):
+        out = run_check()
+        self.assertEqual((out["action"], out["merge_way"], out["base"], out["branch"]), ("merge", "ff", "main", "doku/x"))
+        self.assertIn("merge way: fast-forward of main to aaaaaaa", out["log"])
+        self.assertIn("merge way: ff", out["summary"])
+
+    def test_flow_squash_with_a_reason(self):
+        behind = {"status": "behind", "ahead_by": 1, "behind_by": 2, "commits": []}
+        for kw, part in ((dict(compare=False), "not readable"),                       # API error
+                         (dict(env={"WITH_APP": "false"}), "no app token"),
+                         (dict(compare=behind), "2 commits behind"),
+                         (dict(branch="backlog", base="main/../x"), "plain ref form"),
+                         (dict(branch="doku/a..b"), "plain ref form"),                 # ".." inside a name
+                         (dict(base="doku/x"), "plain ref form"),                      # base = head branch
+                         (dict(private=False), "ff")):
+            with self.subTest(**{k: str(v) for k, v in kw.items()}):
+                out = run_check(**kw)
+                self.assertEqual(out["action"], "merge")
+                if part == "ff":
+                    self.assertEqual(out["merge_way"], "ff")        # a public repository without a session line
+                    continue
+                self.assertEqual((out["merge_way"], out["base"], out["branch"]), ("squash", "", ""))
+                self.assertIn("merge way: squash: ", out["log"])
+                self.assertIn(part, out["log"])
+                self.assertIn(part, out["summary"])
+        # Red stays red: no merge way is decided for a head that is not mergeable.
+        out = run_check(ci="failure")
+        self.assertEqual((out["action"], out["merge_way"]), ("comment", "squash"))
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# release PRs of the app
+# ---------------------------------------------------------------------------------------------------------------
+class ReleasePrTest(CheckCase):
+    ENV = {"APP_PR": "release", "RELEASE_FILES": "pyproject.toml CHANGELOG.md"}
+
+    def release(self, files, branch="release/v1.2.3", commits=None, env=None):
+        return run_check(author=APP, branch=branch, env={**self.ENV, **(env or {})}, commits=commits, files=[
+            {"status": "modified", "filename": f, "patch": "@@ -1 +1 @@\n-a\n+b"} for f in files])
+
+    def test_release_pr_merges_and_asks_for_the_tag(self):
+        out = self.release(["pyproject.toml", "CHANGELOG.md"])
+        self.assertEqual((out["action"], out["follow_up"], out["version"]), ("merge", "taggen", "1.2.3"), out["log"])
+        out = self.release(["CHANGELOG.md"], branch="release/v2026.11.15.2")
+        self.assertEqual((out["action"], out["version"]), ("merge", "2026.11.15.2"), out["log"])
+
+    def test_release_pr_that_changes_more_is_commented(self):
+        out = self.release(["pyproject.toml", "Dockerfile"])
+        self.assertAction(out, "comment")
+        self.assertIn("release PR changes more than RELEASE_FILES (pyproject.toml CHANGELOG.md)", out["reason"])
+
+    def test_foreign_commit_in_a_release_pr(self):
+        out = self.release(["CHANGELOG.md"], commits=[{"author": {"login": APP}}, {"author": {"login": "octo"}}])
+        self.assertAction(out, "comment", f"commits that do not come from {APP}")
+
+    def test_not_taken_without_the_switch(self):
+        self.assertAction(run_check(author=APP, branch="release/v1.2.3", files=[]), "nothing")
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# pin PRs of the app: pin lines, inventory pins, breaking releases
+# ---------------------------------------------------------------------------------------------------------------
+PIN_PREFIX = "registry.example/org/"
+COMPOSE = "stacks/widget-gateway/compose.yaml"
+CFG_REAL = {"schema": "semver", "changelog": {"datei": "CHANGELOG.md", "form": "keepachangelog", "sprache": "en"},
+            "abbilder": [PIN_PREFIX + "widget"]}
+
+
+def cl(*sections: str) -> str:
+    return _wf.changelog(*sections)
+
+
+def pin_run(*, branch="pin/widget", old="v0.30.0", new="v0.31.0", image=PIN_PREFIX + "widget", patch=None,
+            changelog=None, config="real", comments=None, commits=None, files=None, env=None, merge="CLEAN",
+            fixtures=None):
+    """One run for a pin PR. changelog: {ref: text}; a ref without an entry is an API error.
+    config: "real", a dict (JSON), a str (raw text) or None (API error)."""
+    name = re.sub(r"-(v[0-9][A-Za-z0-9._-]*|main-[0-9a-f]+)$", "", branch.removeprefix("pin/"))
+    src = f"repos/O/{name}/contents"
+    fx: dict = {}
+    if config == "real":
+        config = CFG_REAL
+    ref_new = new.removeprefix("main-")
+    if config is not None:
+        fx[f"{src}/.github/release-automatik.json?ref={ref_new}"] = config if isinstance(config, str) else json.dumps(config)
+    for ref, text in (changelog or {}).items():
+        fx[f"{src}/CHANGELOG.md?ref={ref}"] = text
+    fx.update(fixtures or {})
+    if files is None:
+        files = [{"status": "modified", "filename": COMPOSE, "patch": patch or _wf.pin_patch(image, old, new)}]
+    return run_check(author=APP, branch=branch, files=files, commits=commits, comments=comments, merge=merge,
+                     fixtures=fx, env={"APP_PR": "pin", "PIN_PREFIX": PIN_PREFIX, **(env or {})}, repo="O/fleet",
+                     private=True, assoc="NONE")
+
+
+class PinPrTest(CheckCase):
+    GOOD = {"v0.26.2": cl(_wf.CL_0262), "v0.26.3": cl(_wf.CL_0263, _wf.CL_0262)}
+
+    def test_compose_path_pattern_is_neutral_and_strict(self):
+        """The workflow names no folder: `<folder>/<name>/compose.yaml`, two levels, exactly that file name."""
+        self.assertNotIn("stacks", TEXT)
+        patch = _wf.pin_patch(PIN_PREFIX + "widget", "v0.26.2", "v0.26.3")
+        for path in ("stacks/widget-gateway/compose.yaml", "stacks/a.b_c-1/compose.yaml", "other/x/compose.yaml"):
+            out = pin_run(old="v0.26.2", new="v0.26.3", changelog=self.GOOD,
+                          files=[{"status": "modified", "filename": path, "patch": patch}])
+            self.assertAction(out, "merge")
+        for path in ("compose.yaml", "x/compose.yaml", "stacks/a/b/compose.yaml", "stacks/x/docker-compose.yaml",
+                     "stacks/x/compose.yaml.bak", "stacks/x/composeXyaml", "stacks//compose.yaml",
+                     "stacks/../compose.yaml", "./x/compose.yaml", ".hidden/x/compose.yaml", "stacks/x/compose.yaml/y",
+                     "../x/compose.yaml"):
+            out = pin_run(old="v0.26.2", new="v0.26.3", changelog=self.GOOD,
+                          files=[{"status": "modified", "filename": path, "patch": patch}])
+            self.assertAction(out, "comment", "pin PR changes more than <folder>/<name>/compose.yaml")
+
+    def test_foreign_pin_line_is_commented(self):
+        patch = _wf.pin_patch("registry.invalid/library/widget", "v0.30.0", "v0.31.0")
+        out = pin_run(patch=patch)
+        self.assertAction(out, "comment")
+        self.assertIn(f"pin PR changes more than pin lines of {PIN_PREFIX}", out["reason"])
+
+    def test_pin_prefix_missing(self):
+        out = pin_run(env={"PIN_PREFIX": ""})
+        self.assertAction(out, "comment")
+        self.assertIn("(PIN_PREFIX missing)", out["reason"])
+
+    def test_commit_of_another_author_in_a_pin_pr(self):
+        out = pin_run(commits=[{"author": {"login": APP}}, {"author": {"login": "octo"}}])
+        self.assertAction(out, "comment", f"commits that do not come from {APP}")
+
+    # --- breaking releases
+    def test_a_breaking_release_is_held(self):
+        new_doc = cl(_wf.CL_031, _wf.CL_030)
+        out = pin_run(changelog={"v0.30.0": cl(_wf.CL_030), "v0.31.0": new_doc})
+        self.assertAction(out, "hold")
+        line = "**A breaking release: read \"Upgrading from 0.30.x\" under \"Removed\" before you update.** It starts from a"
+        nr = _wf.first_line_with(new_doc, line)
+        self.assertEqual(out["reason"], f'breaking release: O/widget v0.30.0 → v0.31.0: CHANGELOG.md:{nr} declares a break ("{line}")')
+        self.assertEqual(out["pr"], "7")
+
+    def test_the_break_comes_from_the_changelog_not_from_semver_alone(self):
+        out = pin_run(old="v1.30.0", new="v1.31.0", changelog={"v1.30.0": cl(_wf.CL_030), "v1.31.0": cl(_wf.CL_031, _wf.CL_030)})
+        self.assertAction(out, "hold")
+        self.assertIn('CHANGELOG.md:', out["reason"])
+        self.assertIn('declares a break ("**A breaking release: read "Upgrading from 0.30.x"', out["reason"])
+
+    def test_a_0x_minor_is_held_only_with_a_declared_break(self):
+        lib = dict(branch="pin/gadget", image=PIN_PREFIX + "gadget", old="v0.17.0", new="v0.18.0")
+        docs = {"v0.17.0": cl(_wf.CL_0170), "v0.18.0": cl(_wf.CL_0180, _wf.CL_0170)}
+        out = pin_run(changelog=docs, **lib)
+        self.assertEqual((out["action"], out["reason"]), ("merge", ""), out["log"])
+        self.assertIn("O/gadget v0.17.0 → v0.18.0: no break (semver and CHANGELOG.md)", out["log"])
+        # A release with a "### Removed" section: held, the comment names the place.
+        ui = {"v0.2.0": cl(_wf.CL_UI_020), "v0.3.0": cl(_wf.CL_UI_030, _wf.CL_UI_020)}
+        out = pin_run(old="v0.2.0", new="v0.3.0", changelog=ui)
+        self.assertAction(out, "hold")
+        nr = _wf.first_line_with(ui["v0.3.0"], "### Removed")
+        self.assertEqual(out["reason"], f'breaking release: O/widget v0.2.0 → v0.3.0: CHANGELOG.md:{nr} declares a break ("### Removed")')
+        # A German category holds as well.
+        entfernt = docs["v0.18.0"].replace("### Fixed", "### Entfernt\n\n- `old.py`\n\n### Fixed", 1)
+        out = pin_run(changelog={"v0.17.0": docs["v0.17.0"], "v0.18.0": entfernt}, **lib)
+        self.assertAction(out, "hold")
+        self.assertIn(f'CHANGELOG.md:{_wf.first_line_with(entfernt, "### Entfernt")} declares a break ("### Entfernt")', out["reason"])
+        # The major step holds without any mark; so does an unreadable changelog.
+        for old, new in (("v0.9.0", "v1.0.0"), ("v1.2.3", "v2.0.0")):
+            out = pin_run(old=old, new=new, changelog={old: docs["v0.17.0"], new: docs["v0.18.0"]})
+            self.assertAction(out, "hold")
+            self.assertIn("major step", out["reason"])
+        out = pin_run(changelog={}, **lib)
+        self.assertAction(out, "hold")
+        self.assertIn("CHANGELOG.md not readable", out["reason"])
+        self.assertAction(pin_run(changelog={"v0.18.0": docs["v0.18.0"]}, **lib), "hold")
+
+    def test_a_patch_pin_merges_as_before(self):
+        out = pin_run(old="v0.26.2", new="v0.26.3", changelog=self.GOOD)
+        self.assertEqual((out["action"], out["reason"]), ("merge", ""), out["log"])
+        self.assertIn("O/widget v0.26.2 → v0.26.3: no break (semver and CHANGELOG.md)", out["log"])
+
+    def test_without_a_changelog_semver_decides(self):
+        none = {"schema": "semver", "changelog": None, "abbilder": [PIN_PREFIX + "widget"]}
+        out = pin_run(old="v0.1.3", new="v0.1.4", config=none)
+        self.assertAction(out, "merge")
+        self.assertIn("no changelog", out["log"])
+        # A 0.x minor alone holds nothing: without a changelog no release can declare a break.
+        self.assertAction(pin_run(old="v0.1.4", new="v0.2.0", config=none), "merge")
+        out = pin_run(old="v0.9.4", new="v1.0.0", config=none)
+        self.assertAction(out, "hold")
+        self.assertIn("major step", out["reason"])
+
+    def test_date_and_main_tags_are_judged_by_the_changelog_only(self):
+        old = "# Changelog\n\n## 2026-11-15 — old\n"
+        new = "# Changelog\n\n## 2026-11-21 — deps\n\n## 2026-11-15 — old\n"
+        out = pin_run(branch="pin/my-site", old="v2026.11.15", new="v2026.11.21",
+                      changelog={"v2026.11.15": old, "v2026.11.21": new})
+        self.assertAction(out, "merge")
+        out = pin_run(branch="pin/my-site", old="v2026.11.15", new="v2026.11.21",
+                      changelog={"v2026.11.15": old, "v2026.11.21": new.replace("deps", "BREAKING: new paths")})
+        self.assertAction(out, "hold")
+        # main-<sha>: the changelog is read at the commit of each tag.
+        out = pin_run(branch="pin/tool", old="main-366522297562", new="main-a5372f009378",
+                      changelog={"366522297562": old, "a5372f009378": new})
+        self.assertAction(out, "merge")
+
+    def test_whatever_cannot_be_read_holds(self):
+        """Fail safe: a merge only after a complete pass."""
+        two = (_wf.pin_patch(PIN_PREFIX + "widget", "v0.26.2", "v0.26.3") + "\n"
+               + _wf.pin_patch(PIN_PREFIX + "other", "v0.26.2", "v0.26.4"))
+        for name, kw, part in (
+                ("private repository, API error", dict(changelog={}), "CHANGELOG.md not readable"),
+                ("old ref missing", dict(changelog={"v0.26.3": self.GOOD["v0.26.3"]}), "CHANGELOG.md not readable"),
+                ("config missing", dict(config=None), "release-automatik.json not readable"),
+                ("config broken", dict(config="{broken"), "changelog file not readable"),
+                ("path out", dict(config={"changelog": {"datei": "../x"}}), "changelog file not readable"),
+                ("no file named", dict(config={"changelog": {}}), "changelog file not readable"),
+                ("tag forms differ", dict(new="main-a5372f009378"), "tag forms differ"),
+                ("unknown form", dict(old="latest", new="stable"), "unknown tag form"),
+                ("two new tags", dict(patch=two), "more than one new tag")):
+            with self.subTest(name):
+                out = pin_run(**{"old": "v0.26.2", "new": "v0.26.3", "changelog": self.GOOD, **kw})
+                self.assertAction(out, "hold")
+                self.assertIn(part, out["reason"])
+
+    def test_one_hold_then_the_human_decides(self):
+        """The same reason already said: nothing, never a merge -- the human releases by hand."""
+        docs = {"v0.30.0": cl(_wf.CL_030), "v0.31.0": cl(_wf.CL_031, _wf.CL_030)}
+        reason = pin_run(changelog=docs)["reason"]
+        said = [{"user": {"login": "github-actions[bot]"}, "body": f"⏸️ No auto-merge, held as a draft: {reason}. …"}]
+        out = pin_run(changelog=docs, comments=said)
+        self.assertAction(out, "nothing")
+        self.assertIn("already held", out["reason"])
+        # A new release in the rolling PR is a new reason; a comment by someone else is no hold.
+        docs2 = {"v0.30.0": cl(_wf.CL_030), "v0.32.0": cl(_wf.CL_031.replace("0.31.0", "0.32.0"), _wf.CL_030)}
+        self.assertAction(pin_run(new="v0.32.0", changelog=docs2, comments=said), "hold")
+        stranger = [{"user": {"login": "octo"}, "body": reason}]
+        self.assertAction(pin_run(changelog=docs, comments=stranger), "hold")
+
+    def test_the_hold_comes_before_the_wait_for_the_checks(self):
+        self.assertLess(SCRIPT.index('BREAK="$(check_break)"'), SCRIPT.index(LOOP_FROM))
+        self.assertLess(SCRIPT.index('BREAK="$(check_break)"'), SCRIPT.index("emit merge"))
+        # Only "free" lets on: an empty or broken result holds.
+        self.assertIn('if [ "$BREAK" != free ]; then hold_once', SCRIPT)
+
+    # --- inventory pin lines
+    INV_A = "inventory/group_vars/alpha.yml"
+    INV_B = "inventory/group_vars/beta.yml"
+    INV_ENV = {"PIN_LINES": f"{INV_A}=alpha_pin_tool {INV_B}=beta_source_sha", "PIN_FRAGMENTS": "changelog.d"}
+    FRAGMENT = {"status": "added", "filename": "changelog.d/2026-12-01-alpha-pin.md",
+                "patch": "@@ -0,0 +1,2 @@\n+### Changed\n+- Alpha: tool payload pin `6a3b8d46` -> `d0fa145c`"}
+
+    @staticmethod
+    def inv_patch(key: str, old: str = "6a3b8d46c95ab81b5b6b20e555f3162ce9fff7e2",
+                  new: str = "d0fa145c7810a0f45ffb0f4f9a7a9a0095d1b71e", extra: str = "") -> str:
+        """The patch of one pin line of an inventory file (key exchangeable)."""
+        return ("@@ -171,7 +171,7 @@ alpha_pin_other: 6e435bbea1fd7d4395e2409ace4bd58ad7eb5892\n"
+                " # the tool since 2026-11-30 on 6a3b8d46: closes \"main red\" of release.yml\n"
+                f"-{key}: {old}\n+{key}: {new}\n{extra}"
+                " alpha_pin_third: c1b15bc061f5de5ef29df49f8f62cfbdeab30b33\n"
+                " # something since 2026-10-15")
+
+    def inv(self, files, env=None, branch="pin/tool-alpha"):
+        return pin_run(branch=branch, files=files, env=self.INV_ENV if env is None else env,
+                       config=None)
+
+    def inv_file(self, path, key, **kw) -> dict:
+        return {"status": "modified", "filename": path, "patch": self.inv_patch(key, **kw)}
+
+    def test_inventory_pin_with_its_fragment_merges(self):
+        out = self.inv([self.inv_file(self.INV_A, "alpha_pin_tool"), self.FRAGMENT])
+        self.assertEqual((out["action"], out["reason"]), ("merge", ""), out["log"])
+        self.assertNotIn("breaking release", out["log"])
+        out = self.inv([self.inv_file(self.INV_B, "beta_source_sha", old="686f3d1447d940d4a687b3b0660326f297354dba"),
+                        self.FRAGMENT], branch="pin/tool-beta")
+        self.assertEqual((out["action"], out["reason"]), ("merge", ""), out["log"])
+
+    def test_inventory_without_an_entry_stays_by_hand(self):
+        out = self.inv([self.inv_file(self.INV_A, "alpha_pin_tool"), self.FRAGMENT], env={})
+        self.assertEqual(out["reason"], "pin PR changes more than <folder>/<name>/compose.yaml", out["log"])
+
+    def test_inventory_only_exactly_these_lines(self):
+        a = self.INV_A
+        cases = {
+            "other key in the listed file": [self.inv_file(a, "alpha_pin_other")],
+            "key listed for the other file": [self.inv_file(a, "beta_source_sha")],
+            "extra line beside the pin": [{"status": "modified", "filename": a, "patch": self.inv_patch(
+                "alpha_pin_tool", extra="+alpha_switch: true\n")}],
+            "comment changed beside the pin": [{"status": "modified", "filename": a, "patch": self.inv_patch(
+                "alpha_pin_tool", extra="-# old\n+# new\n")}],
+            "value is no 40-hex SHA": [self.inv_file(a, "alpha_pin_tool", new="main")],
+            "short SHA": [self.inv_file(a, "alpha_pin_tool", new="d0fa145c")],
+            "indented (not the top-level key)": [self.inv_file(a, "  alpha_pin_tool")],
+            "key only added (no pair)": [{"status": "modified", "filename": a,
+                                          "patch": "@@ -1,1 +1,2 @@\n x: 1\n+alpha_pin_tool: " + "a" * 40}],
+            "key twice added": [{"status": "modified", "filename": a, "patch": self.inv_patch(
+                "alpha_pin_tool", extra="+alpha_pin_tool: " + "b" * 40 + "\n")}],
+            "file added instead of modified": [{"status": "added", "filename": a,
+                                                "patch": self.inv_patch("alpha_pin_tool")}],
+            "fragment alone": [self.FRAGMENT],
+            "fragment in a subfolder": [self.inv_file(a, "alpha_pin_tool"), {**self.FRAGMENT, "filename": "changelog.d/x/a.md"}],
+            "fragment modified instead of added": [self.inv_file(a, "alpha_pin_tool"), {**self.FRAGMENT, "status": "modified"}],
+            "fragment in a look-alike folder": [self.inv_file(a, "alpha_pin_tool"), {**self.FRAGMENT, "filename": "changelogXd/a.md"}],
+            "a third file": [self.inv_file(a, "alpha_pin_tool"),
+                             {"status": "modified", "filename": "inventory/hosts.yml", "patch": "@@\n-a\n+b"}],
+            "no patch": [{"status": "modified", "filename": a}],
+        }
+        for name, files in cases.items():
+            with self.subTest(name):
+                out = self.inv(files)
+                self.assertAction(out, "comment", "pin PR changes more than <folder>/<name>/compose.yaml")
+
+    def test_inventory_entry_broken(self):
+        out = self.inv([self.inv_file(self.INV_A, "alpha_pin_tool")], env={"PIN_LINES": "only-a-word"})
+        self.assertIn("PIN_LINES: an entry is not <file>=<key>", out["reason"], out["log"])
+
+    def test_inventory_and_compose_together(self):
+        """Both kinds in one PR: the compose lines still go through only_pin_lines and the break check."""
+        compose = {"status": "modified", "filename": COMPOSE, "patch": _wf.pin_patch(PIN_PREFIX + "widget", "v0.30.0", "v0.31.0")}
+        out = pin_run(files=[compose, self.inv_file(self.INV_A, "alpha_pin_tool")], env=self.INV_ENV,
+                      changelog={"v0.30.0": cl(_wf.CL_030), "v0.31.0": cl(_wf.CL_031, _wf.CL_030)})
+        self.assertAction(out, "hold")
+        foreign = {**compose, "patch": compose["patch"].replace(PIN_PREFIX, "registry.invalid/library/")}
+        out = pin_run(files=[foreign, self.inv_file(self.INV_A, "alpha_pin_tool")], env=self.INV_ENV)
+        self.assertIn("pin PR changes more than pin lines of", out["reason"], out["log"])
+
+    # --- release attachments in the whole step
+    def test_attachments_in_the_whole_step(self):
+        sums_files = {"c.py": b"new\n", "k.js": b"k\n"}
+        sums = "".join(f"{__import__('hashlib').sha256(v).hexdigest()}  {n}\n" for n, v in sums_files.items())
+        entries = "O/widget=stacks/p/release:* O/widget=stacks/p/config:k.js"
+        head = f"?ref={HEAD}"
+        base = {f"repos/O/widget/releases/tags/v0.31.0": {"assets": [{"name": "SHA256SUMS", "id": 7}]},
+                "repos/O/widget/releases/assets/7": sums,
+                f"repos/O/fleet/contents/stacks/p/release/c.py{head}": "new\n",
+                f"repos/O/fleet/contents/stacks/p/release/k.js{head}": "k\n",
+                f"repos/O/fleet/contents/stacks/p/config/k.js{head}": "k\n",
+                f"repos/O/fleet/contents/stacks/p/release/SHA256SUMS{head}": sums}
+        docs = {"v0.30.0": cl(_wf.CL_030), "v0.31.0": cl(_wf.CL_0263.replace("0.26.3", "0.31.0"), _wf.CL_030)}
+        compose = {"status": "modified", "filename": COMPOSE, "patch": _wf.pin_patch(PIN_PREFIX + "widget", "v0.30.0", "v0.31.0")}
+        files = [compose, {"status": "modified", "filename": "stacks/p/release/c.py", "patch": "x"},
+                 {"status": "added", "filename": "stacks/p/release/SHA256SUMS", "patch": "x"}]
+        env = {"PIN_ATTACHMENTS": entries}
+        out = pin_run(branch="pin/widget-v0.31.0", files=files, env=env, changelog=docs, fixtures=base)
+        self.assertEqual((out["action"], out["reason"]), ("merge", ""), out["log"])
+        # A file at the head that does not match the release: commented.
+        bad = dict(base, **{f"repos/O/fleet/contents/stacks/p/config/k.js{head}": "tampered\n"})
+        out = pin_run(branch="pin/widget-v0.31.0", files=files, env=env, changelog=docs, fixtures=bad)
+        self.assertAction(out, "comment")
+        self.assertIn("release attachments: stacks/p/config/k.js does not match the SHA256SUMS of the release", out["reason"])
+        # Two source repositories for one branch: no statement.
+        out = pin_run(branch="pin/widget-v0.31.0", files=files, changelog=docs, fixtures=base,
+                      env={"PIN_ATTACHMENTS": entries + " P/widget=a:*"})
+        self.assertAction(out, "comment", "PIN_ATTACHMENTS: two source repositories fit the branch pin/widget-v0.31.0")
+        # Without PIN_ATTACHMENTS every file besides the compose file stays by hand.
+        out = pin_run(branch="pin/widget-v0.31.0", files=files, changelog=docs, fixtures=base)
+        self.assertAction(out, "comment", "pin PR changes more than <folder>/<name>/compose.yaml")
+
+
+class PinPrFlowTest(unittest.TestCase):
+    """Order and wiring of the pin and app PR checks in the script (text)."""
+
+    def test_pin_lines_come_from_the_compose_patches_and_attachments_are_checked_after_them(self):
+        self.assertRegex(SCRIPT, r'elif \[ -z "\$SOURCE" \] && \[ -n "\$OTHERS" \]; then\s+REASON="pin PR changes more '
+                                 r'than <folder>/<name>/compose\.yaml"')
+        self.assertIn('select(.filename | test("^[A-Za-z0-9_-][A-Za-z0-9._-]*/[A-Za-z0-9_-][A-Za-z0-9._-]*/compose\\\\.yaml$")) | .patch',
+                      SCRIPT)
+        self.assertLess(SCRIPT.index('only_pin_lines "${PIN_PREFIX:-}" <<<"$PATCHES"'), SCRIPT.index('ATTACH="$(check_attachments'))
+        self.assertLess(SCRIPT.index('ATTACH="$(check_attachments'), SCRIPT.index("emit merge"))
+        self.assertIn('result="$(attachments_ok "$expected" "$actual" <<<"$OTHERS")"', SCRIPT)
+        self.assertIn('releases/assets/$aid" -H "Accept: application/octet-stream"', SCRIPT)
+        self.assertIn('contents/$p?ref=$HEAD_SHA" -H "Accept: application/vnd.github.raw"', SCRIPT)
+
+    def test_app_prs_go_through_the_same_acceptance(self):
+        # Origin per API, kind from author and branch, app commits only from the author, then the required workflows.
+        self.assertIn('KIND="$(pr_kind "$AUTHOR" "$(jq -r \'.head.ref\' <<<"$J")" "${APP_PR:-}" "${DOCS_PR:-}")"', SCRIPT)
+        self.assertIn("select(.author.login != $a)", SCRIPT)
+        self.assertLess(SCRIPT.index('if [ "$KIND" = dependabot ]; then'), SCRIPT.index(LOOP_FROM))
+        self.assertLess(SCRIPT.index('only_pin_lines "${PIN_PREFIX:-}"'), SCRIPT.index("emit merge"))
+
+    def test_orphaned_check_comes_before_the_merge(self):
+        self.assertLess(SCRIPT.index('if dependabot_gave_up <<<"$DB_SAYS"; then'), SCRIPT.index(LOOP_FROM))
+        self.assertLess(SCRIPT.index('orphaned "$BRANCH" <<<"$ENTRIES"'), SCRIPT.index("emit merge"))
+        # Without entries read there is no statement (empty input would mean "orphaned").
+        self.assertIn('if [ -n "$ENTRIES" ] && orphaned', SCRIPT)
+
+    def test_red_asks_for_the_base_first(self):
+        self.assertIn('{ on_red "required workflow $wf is red ($RESULT)"; exit 0; }', SCRIPT)
+        self.assertIn('{ on_red "check red ($RED)"; exit 0; }', SCRIPT)
+        self.assertNotIn('comment_once "required workflow', SCRIPT)
+        # Measured with the compare API -- BEHIND does not exist without branch protection.
+        self.assertIn('gh api "repos/$REPO/compare/$BASE...$HEAD_SHA" -q .behind_by', SCRIPT)
+        self.assertIn('update) bring_up "$1 on an outdated base', SCRIPT)
+        self.assertIn('BASE_OK="$BASE"; BRANCH_OK="$BRANCH"\n  emit update "$1"', SCRIPT)
+
+    def test_triggers_and_job_filters(self):
+        self.assertIn("(github.event_name == 'workflow_dispatch' && !inputs.rebuild) || (", TEXT)
+        self.assertIn("HEAD_SHA: ${{ github.event.workflow_run.head_sha || github.event.pull_request.head.sha || "
+                      "inputs.head_sha }}", TEXT)
+        self.assertIn('[[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || { emit nothing "no valid head"; exit 0; }', SCRIPT)
+        self.assertIn("the scheduled run (every 6 h) checks again", SCRIPT)
+        for branch in ("dependabot/", "release/", "pin/", "doku/", "docs/"):
+            self.assertIn(f"startsWith(github.event.workflow_run.head_branch, '{branch}')", TEXT, branch)
+        self.assertIn("startsWith(github.event.workflow_run.head_branch, 'docs/') ||\n"
+                      "      github.event.workflow_run.head_branch == 'backlog'))", TEXT)
+
+    def test_leaving_the_draft_checks_at_once(self):
+        # `pull_request` of the same repository only (the trigger itself is in the wrapper); never pull_request_target.
+        self.assertIn("      github.event_name == 'pull_request' &&\n"
+                      "      github.event.pull_request.head.repo.full_name == github.repository) || (", TEXT)
+        self.assertNotIn("pull_request_target", TEXT.replace("pull_request_target", "", 0).split("\njobs:\n", 1)[1])
+        # No job checks out code.
+        self.assertNotIn("actions/checkout", TEXT)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# stacked pin PRs and release attachments against gh stand-ins
+# ---------------------------------------------------------------------------------------------------------------
+class StackedPinPrTest(unittest.TestCase):
+    """The stacked-PR block of the step in real bash: wait for the PR below while it may still merge."""
+
+    BLOCK = TEXT.split('          SUPERSEDED=""\n', 1)[1].split("          # Every required workflow must have run", 1)[0]
+    BODY = _wf.dedent(_wf.function_source(TEXT, "required_state") + '          SUPERSEDED=""\n' + BLOCK)
+
+    def stack(self, *, runs, below_date, open_prs, commits) -> subprocess.CompletedProcess:
+        sb = Sandbox("stack-")
+        try:
+            sb.fixture("repos/O/fleet/actions/runs", {"workflow_runs": runs})
+            sb.fixture("repos/O/fleet/pulls?state=open&per_page=100", open_prs)
+            script = ("set -euo pipefail\nREPO=O/fleet; PR=12; KIND=pin; REQUIRED_WORKFLOWS='ci.yml'\n"
+                      f"COMMITS={shlex.quote(json.dumps(commits))}\n"
+                      'emit() { echo "action=$1 reason=$2"; }\n' + HELPERS + self.BODY + 'echo "superseded=$SUPERSEDED"\n')
+            return sb.run(script, sb.env(REPO="O/fleet"))
+        finally:
+            sb.cleanup()
+
+    def test_the_stacked_pr_waits_or_replaces_the_one_below(self):
+        now = dt.datetime.now(dt.timezone.utc)
+
+        def ago(hours: float) -> str:
+            return (now - dt.timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        u, h = "u" * 40, "h" * 40
+
+        def commits(date: str) -> list:
+            return [{"sha": u, "commit": {"committer": {"date": date}}}, {"sha": h, "commit": {"committer": {"date": ago(0)}}}]
+
+        def runs(status, conclusion):
+            return [{"path": ".github/workflows/ci.yml", "status": status, "conclusion": conclusion, "created_at": "1"}]
+
+        def prs(draft):
+            return [{"number": 9, "head": {"sha": u}, "draft": draft}, {"number": 12, "head": {"sha": h}, "draft": False}]
+        cases = {
+            "below runs": (runs("in_progress", None), ago(0.5), False, "action=nothing reason=stacked on #9"),
+            "below green, not merged": (runs("completed", "success"), ago(1), False, "action=nothing reason=stacked on #9"),
+            "below without a run": ([], ago(1), False, "action=nothing reason=stacked on #9"),
+            "below red": (runs("completed", "failure"), ago(1), False, "superseded=9"),
+            "below 7 h old": (runs("in_progress", None), ago(7), False, "superseded=9"),
+            "below a draft": (runs("in_progress", None), ago(1), True, "superseded=9"),
+        }
+        for name, (rs, date, draft, want) in cases.items():
+            r = self.stack(runs=rs, below_date=date, open_prs=prs(draft), commits=commits(date))
+            self.assertEqual(r.returncode, 0, f"{name}: {r.stdout}{r.stderr}")
+            self.assertIn(want, r.stdout, name)
+            if want.startswith("superseded"):
+                self.assertNotIn("action=", r.stdout, name)
+        # Not stacked (the PR below is merged and gone): no wait, nothing to close.
+        r = self.stack(runs=runs("in_progress", None), below_date=ago(1), open_prs=[prs(False)[1]], commits=commits(ago(1)))
+        self.assertEqual(r.stdout.strip(), "superseded=", r.stderr)
+
+    def test_stacked_check_is_wired_into_the_flow(self):
+        # After the hold check of breaking releases, before the required workflows of the own head.
+        self.assertLess(SCRIPT.index('hold_once "breaking release: '), SCRIPT.index('BELOW="$(stacked_below "$PR"'))
+        self.assertLess(SCRIPT.index('BELOW="$(stacked_below "$PR"'), SCRIPT.index(LOOP_FROM))
+        self.assertIn("superseded: ${{ steps.check.outputs.superseded }}", TEXT)
+        # Closing the PR below only after a merge, and after every merge step.
+        self.assertIn("if: needs.decide.outputs.action == 'merge' && needs.decide.outputs.superseded != ''", TEXT)
+        close = TEXT.index("- name: Close the pin PR below (stacked)")
+        for name in ("- name: Merge (app)", "- name: Merge (without app)", "- name: Fast-forward (app)"):
+            self.assertLess(TEXT.index(name), close, name)
+
+
+class CheckAttachmentsTest(unittest.TestCase):
+    """`check_attachments` (the API half) in real bash against a gh stand-in: SHA256SUMS of the release, actual at the head."""
+
+    FN = _wf.function_source(TEXT, "check_attachments")
+
+    def test_against_a_gh_stand_in(self):
+        import hashlib
+        files = {"stacks/p/release/c.py": b"new\n", "stacks/p/release/k.js": b"k\n", "stacks/p/config/k.js": b"k\n"}
+        sums = "".join(f"{hashlib.sha256(v).hexdigest()}  {n}\n" for n, v in (("c.py", b"new\n"), ("k.js", b"k\n")))
+        files["stacks/p/release/SHA256SUMS"] = sums.encode()
+        pins = f"+    image: registry.example/o/app:v1.0.1@sha256:{'a' * 64}"
+        entries = "O/app=stacks/p/release:* O/app=stacks/p/config:k.js"
+
+        def run(changed: str, patches: str = pins, entry: str = entries, tamper: bool = False) -> subprocess.CompletedProcess:
+            sb = Sandbox("attach-")
+            try:
+                sb.fixture("repos/O/app/releases/tags/v1.0.1", {"assets": [{"name": "SHA256SUMS", "id": 7}]})
+                sb.fixture("repos/O/app/releases/assets/7", sums)
+                for path, content in files.items():
+                    text = "tampered\n" if tamper and path == "stacks/p/config/k.js" else content.decode()
+                    sb.fixture(f"repos/O/fleet/contents/{path}?ref={'1' * 40}", text)
+                script = (f"set -euo pipefail\nREPO=O/fleet; HEAD_SHA={'1' * 40}\n"
+                          f"PIN_ATTACHMENTS={shlex.quote(entry)}\nPATCHES={shlex.quote(patches)}\nOTHERS={shlex.quote(changed)}\n"
+                          + HELPERS + self.FN + "check_attachments O/app v1.0.1\n")
+                return sb.run(script, sb.env(REPO="O/fleet"))
+            finally:
+                sb.cleanup()
+        r = run("modified stacks/p/release/c.py\nadded stacks/p/release/SHA256SUMS")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("O/app v1.0.1: 2 attachments changed, 4 checked", r.stdout)
+        # No pin to the tag, a file at the head tampered with, a file outside, an unknown release, a missing file.
+        self.assertEqual(run("", patches=pins.replace("v1.0.1", "v1.0.0")).returncode, 1)
+        r = run("", tamper=True)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("stacks/p/config/k.js does not match the SHA256SUMS of the release", r.stdout)
+        self.assertEqual(run("added stacks/p/other.sh").returncode, 1)
+        self.assertEqual(run("", entry="O/app=stacks/p/config:missing.js").returncode, 1)
+        self.assertEqual(run("").returncode, 0)
+
+
+class SourceRepositoryStepTest(unittest.TestCase):
+    """Step `source`: the name of a pin PR's source repository, only its name (for the read token)."""
+
+    SCRIPT = _wf.run_block(JOBS["decide"].split("- name: Source repository of a pin PR", 1)[1])
+
+    def test_name_from_the_branch(self):
+        for ref, want in (("pin/widget", "widget"), ("pin/gadget-v0.15.0", "gadget"), ("pin/tool-main-67b3c0f41402", "tool"),
+                          ("pin/app-agg", "app-agg"), ("dependabot/pip/x", ""), ("pin/a;b", ""), ("pin/Tiny", "")):
+            sb = Sandbox("source-")
+            try:
+                sb.fixture(f"repos/O/fleet/commits/{HEAD}/pulls", [{"number": 7, "head": {"ref": ref}}])
+                p = sb.run(self.SCRIPT, sb.env(REPO="O/fleet", HEAD_SHA=HEAD))
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                with open(sb.output, encoding="utf-8") as fh:
+                    self.assertEqual(fh.read(), f"name={want}\n", ref)
+            finally:
+                sb.cleanup()
+
+    def test_a_head_that_is_no_sha_reads_nothing(self):
+        sb = Sandbox("source-")
+        try:
+            p = sb.run(self.SCRIPT, sb.env(HEAD_SHA="main"))
+            self.assertEqual(p.returncode, 0, p.stderr)
+            with open(sb.output, encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "name=\n")
+            self.assertEqual(sb.read("calls"), "")
+        finally:
+            sb.cleanup()
+
+    def test_read_token_for_the_source(self):
+        """The source is read with the app's read token when there is one (private source repositories)."""
+        self.assertIn('tok="${SOURCE_TOKEN:-$GH_TOKEN}"', SCRIPT)
+        self.assertEqual(SCRIPT.count('GH_TOKEN="$tok" gh api "repos/$source/contents/'), 3)
+        decide = JOBS["decide"]
+        self.assertIn("SOURCE_TOKEN: ${{ steps.source-token.outputs.token }}", decide)
+        token = _wf.step(decide, "App token to read the source repository")
+        for line in ("if: steps.source.outputs.name != ''", "continue-on-error: true",
+                     "repositories: ${{ steps.source.outputs.name }}", "permission-contents: read"):
+            self.assertIn(line, token)
+        self.assertNotIn(": write", token)
+        self.assertLess(decide.index("id: source\n"), decide.index("id: source-token"))
+        self.assertLess(decide.index("id: source-token"), decide.index("id: check"))
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# waiting period without a registry date
+# ---------------------------------------------------------------------------------------------------------------
+def ago(days: float) -> str:
+    return (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def waiting_run(*, eco="docker", patch=None, seen_days_ago=1.0, cooldown=3,
+                auto="github_actions go_modules docker", seen=None, predecessors=(), file="Dockerfile", hub_file=False,
+                repo="O/app", calls=False) -> dict:
+    """Dependabot PR #38 with a docker image of a registry without a date. predecessors: earlier Dependabot PRs for the
+    search, each a dict with nr, days_ago (newest commit), patch (None: its files are an API error), optional branch,
+    files, date; predecessors=None: the search is an API error."""
+    patch = patch if patch is not None else _wf.DISTROLESS_PATCH
+    branch = f"dependabot/{eco}/base/static-8ce6dd8"
+    if seen is None:
+        seen = ago(seen_days_ago)
+    files = [{"status": "modified", "filename": file, "patch": patch}]
+    if hub_file:        # a second file with a Docker Hub image only: no file of a sighting
+        files.append({"status": "modified", "filename": "stacks/hub/compose.yaml",
+                      "patch": "@@ -1 +1 @@\n-    image: postgres:18.6\n+    image: postgres:18.7\n"})
+    fixtures = {f"repos/{repo}/pulls/38/files": files}
+    if predecessors is not None:
+        nodes = [{"number": 38, "headRefName": branch, "commits": {"nodes": [{"commit": {"committedDate": seen}}]},
+                  "files": {"nodes": [{"path": file}]}}]
+        for v in predecessors:
+            nodes.append({"number": v["nr"], "headRefName": v.get("branch", f"dependabot/{eco}/group-{v['nr']}"),
+                          "commits": {"nodes": [{"commit": {"committedDate": v.get("date") or ago(v["days_ago"])}}]},
+                          "files": {"nodes": [{"path": p} for p in v.get("files", [file])]}})
+            if v.get("patch") is not None:
+                fixtures[f"repos/{repo}/pulls/{v['nr']}/files"] = [{"status": "modified", "filename": file, "patch": v["patch"]}]
+        fixtures["graphql"] = {"data": {"search": {"nodes": nodes + [{}]}}}
+    entry = {"package-ecosystem": eco.replace("_", "-"), "directory": "/"}
+    if cooldown is not None:
+        entry["cooldown"] = {"default-days": cooldown}
+    commits = [{"author": {"login": "dependabot[bot]"}, "commit": {"message": "deps: bump base/static\n",
+                                                                     "committer": {"date": seen}}}]
+    return run_check(author="dependabot[bot]", branch=branch, repo=repo, pr=38, private=False, assoc="NONE", files=files,
+                     commits=commits, fixtures=fixtures, yq={"updates": [entry]},
+                     dby=f"version: 2\nupdates:\n  - package-ecosystem: {eco.replace('_', '-')}\n    directory: /\n",
+                     env={"AUTO_ECOSYSTEMS": auto})
+
+
+class WaitingPeriodTest(CheckCase):
+    """Dependabot skips its cooldown for registries without a date and opens the PR at once; the auto-merge waits the
+    cooldown from the first sighting (the newest commit)."""
+
+    def test_waits_from_the_first_sighting(self):
+        out = waiting_run(seen_days_ago=1)
+        self.assertAction(out, "wait")
+        self.assertIn(_wf.DISTROLESS_IMAGE[:80], out["reason"])
+        self.assertIn("no registry date", out["reason"])
+        self.assertIn("(3 days)", out["reason"])
+
+    def test_merges_after_the_waiting_period(self):
+        out = waiting_run(seen_days_ago=3.5)
+        self.assertAction(out, "merge")
+        self.assertIn("waiting period over", out["log"])
+
+    def test_cooldown_from_the_dependabot_yml(self):
+        self.assertAction(waiting_run(seen_days_ago=4, cooldown=7), "wait")
+        self.assertAction(waiting_run(seen_days_ago=4, cooldown=None), "merge")      # Dependabot's default is 3
+
+    def test_compose_waits_too(self):
+        patch = ("@@ -1 +1 @@\n-    image: registry.test/x/app:1.1@sha256:" + "1" * 64 +
+                 "\n+    image: registry.test/x/app:1.2@sha256:" + "2" * 64 + "\n")
+        out = waiting_run(eco="docker_compose", patch=patch, seen_days_ago=0.5, auto="github_actions docker_compose")
+        self.assertAction(out, "wait")
+
+    def test_docker_hub_keeps_dependabots_cooldown(self):
+        self.assertAction(waiting_run(patch=_wf.HUB_PATCH, seen_days_ago=0.1), "merge")
+
+    def test_an_unreadable_sighting_means_by_hand(self):
+        out = waiting_run(seen="")
+        self.assertAction(out, "comment")
+        self.assertIn("waiting period not checkable", out["reason"])
+
+    def test_without_a_required_check_the_comment_stays(self):
+        """docker is not in auto_ecosystems: by hand, the waiting period does not hide that."""
+        out = waiting_run(auto="github_actions go_modules")
+        self.assertAction(out, "comment")
+        self.assertIn('no required check verifies "docker"', out["reason"])
+
+    # --- first sighting across PRs: a group PR replaces earlier ones that carried the same digest
+    def group(self, **kw) -> dict:
+        kw.setdefault("seen_days_ago", 0.5)
+        return waiting_run(eco="docker_compose", patch=_wf.VALKEY_NEW, file="stacks/app/compose.yaml",
+                           auto="github_actions docker_compose", **kw)
+
+    def test_a_replaced_group_pr_waits_from_the_first_sighting(self):
+        """The digest was first seen in #1244 3.5 days ago: the wait is over, it merges."""
+        other = "+    image: registry.test/x/gateway:9.10.2\n"
+        out = self.group(predecessors=[{"nr": 1257, "days_ago": 1.5, "patch": _wf.VALKEY_NEW},
+                                       {"nr": 1244, "days_ago": 3.5, "patch": _wf.VALKEY_NEW + other}])
+        self.assertAction(out, "merge")
+        self.assertIn("earlier sighting: #1244", out["log"])
+        self.assertNotIn("registry.test/x/gateway", out["log"])        # only this PR's images
+        self.assertIn("waiting period over: " + _wf.VALKEY_REF, out["log"])
+
+    def test_the_search_covers_dependabot_prs_of_the_window(self):
+        """One search: this repository, Dependabot's PRs, created in the last 14 days (twice a longer cooldown)."""
+        for cooldown, days in ((3, 14), (10, 20)):
+            before = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)).strftime("%Y-%m-%d")
+            out = self.group(cooldown=cooldown, predecessors=[])
+            after = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)).strftime("%Y-%m-%d")
+            search = [z for z in out["calls"].splitlines() if z.startswith("api graphql")]
+            self.assertEqual(len(search), 1, out["calls"])
+            self.assertTrue(any(f"q=repo:O/app is:pr author:app/dependabot created:>={d}" in search[0] for d in {before, after}),
+                            search[0])
+            self.assertIn("search(query: $q, type: ISSUE, first: 100)", search[0])
+
+    def test_a_predecessor_shortens_the_wait_only_up_to_its_sighting(self):
+        when = ago(1.5)
+        out = self.group(predecessors=[{"nr": 1257, "date": when, "patch": _wf.VALKEY_NEW}])
+        self.assertAction(out, "wait")
+        self.assertIn(f"first seen {when},", out["reason"])          # the predecessor's commit, not the own one
+
+    def test_a_new_digest_starts_a_new_clock(self):
+        """The predecessor carried another digest of the same tag: the clock starts with this PR."""
+        other, own = _wf.VALKEY_NEW.replace("3ad5a213", "0bad0bad"), ago(0.5)
+        out = self.group(seen=own, predecessors=[{"nr": 1244, "days_ago": 3.5, "patch": other}])
+        self.assertAction(out, "wait")
+        self.assertIn(f"first seen {own},", out["reason"])
+
+    def test_without_a_predecessor_as_before(self):
+        out = self.group(predecessors=[])
+        self.assertAction(out, "wait")
+        self.assertIn("earlier Dependabot PRs with a file of " + _wf.VALKEY_REF + ": 0", out["log"])
+
+    def test_predecessors_outside_the_sighting_do_not_count(self):
+        """Not docker, another file (also one of this PR without such an image), a newer commit: no sighting, and no
+        files read (no fixture -- a read would be an API error and `nothing`)."""
+        out = self.group(hub_file=True, predecessors=[
+            {"nr": 1230, "days_ago": 3.5, "patch": None, "files": ["stacks/hub/compose.yaml"]},
+            {"nr": 1256, "days_ago": 3.5, "branch": "dependabot/pip/x-1.0", "patch": None},
+            {"nr": 1226, "days_ago": 3.5, "files": ["stacks/other/compose.yaml"], "patch": None},
+            {"nr": 1263, "days_ago": 0.1, "patch": None}])
+        self.assertAction(out, "wait")
+
+    def test_an_api_error_means_not_checkable(self):
+        for predecessors in (None, [{"nr": 1244, "days_ago": 3.5, "patch": None}]):     # the search, the files
+            out = self.group(predecessors=predecessors)
+            self.assertAction(out, "nothing")
+            self.assertIn("waiting period not checkable", out["reason"])
+
+    def test_the_own_wait_over_needs_no_search(self):
+        out = self.group(seen_days_ago=3.5, predecessors=None)
+        self.assertAction(out, "merge")
+        self.assertNotIn("graphql", out["calls"])
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# jobs: rights, conditions, commands
+# ---------------------------------------------------------------------------------------------------------------
+# The one case pattern of `delete-branch`, exact line only.
+VERDICT_LINE = '*"Reference does not exist (HTTP 422)"* | *"(HTTP 404)"*) echo "branch $BRANCH is already gone"; exit 0 ;;'
+WRITE = re.compile(r"^      [a-z-]+: write\b", re.M)
+
+
+def permissions(body: str) -> dict[str, str]:
+    m = re.search(r"^    permissions:\n((?:      [a-z-]+: [a-z]+.*\n)+)", body, re.M)
+    return {} if not m else {k: v.split()[0] for k, v in (z.strip().split(": ", 1) for z in m.group(1).splitlines())}
+
+
+class JobRightsTest(unittest.TestCase):
+    def test_workflow_level_permissions_are_empty(self):
+        self.assertIn("\npermissions: {}\n", TEXT.split("\njobs:\n", 1)[0])
+
+    def test_rights_per_job(self):
+        want = {
+            "collect": {"pull-requests": "read"},
+            "dispatch": {"actions": "write"},
+            "decide": {"contents": "read", "pull-requests": "read", "checks": "read", "actions": "read"},
+            "act": {"contents": "write", "pull-requests": "write", "actions": "write"},
+            "confirm-merged": {"pull-requests": "read"},
+            "delete-branch": {"contents": "write"},
+            "rebuild-check": {"contents": "read", "packages": "read", "pull-requests": "read"},
+            "rebuild-dispatch": {"actions": "write"},
+            "post-merge": {"actions": "write"},
+        }
+        self.assertEqual(sorted(JOBS), sorted(want))
+        for name, rights in want.items():
+            self.assertEqual(permissions(JOBS[name]), rights, name)
+
+    def test_a_job_with_write_permission_holds_no_logic(self):
+        """A write job calls only commands of an allow list (the rule in the header of the workflow). `dispatch` holds
+        exactly `actions: write` and nothing else."""
+        allowed = ("echo", "printf", "gh pr merge", "gh pr comment", "gh pr update-branch", "gh workflow run",
+                   'gh pr ready "$PR" --repo "$REPO" --undo',
+                   'gh api "repos/$REPO/issues/$PR/labels" -f "labels[]=waiting-period"',
+                   'gh api "repos/$REPO/git/refs/heads/$BASE"', 'gh api "repos/$REPO/git/refs/heads/$BRANCH"',
+                   'gh api "repos/$REPO/merges"',
+                   'gh pr close "$BELOW" --repo "$REPO" --delete-branch --comment',
+                   # `delete-branch` judges the answer of its one DELETE: an already deleted branch is fine.
+                   'case "$OUT" in', "esac", 'echo "$OUT"', "exit")
+        with_write = {n: b for n, b in JOBS.items() if WRITE.search(b)}
+        self.assertEqual(sorted(with_write), ["act", "delete-branch", "dispatch", "post-merge", "rebuild-dispatch"])
+        for name, body in with_write.items():
+            lines = _wf.run_lines(body)
+            self.assertTrue(lines, name)
+            violations = []
+            for line in lines:
+                if line == VERDICT_LINE:
+                    continue
+                for part in re.split(r"\$\(|`|&&|\|\||[;|(]", line):
+                    words = part.split(")", 1)[0].split()
+                    while words and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0]):
+                        words.pop(0)
+                    if words and not any(" ".join(words).startswith(a) for a in allowed):
+                        violations.append(f"{' '.join(words[:3])}   (in: {line[:70]})")
+            with self.subTest(name):
+                self.assertEqual(violations, [], f"job `{name}` holds write permission and calls more than the allow list")
+        self.assertNotRegex(JOBS["collect"], WRITE)
+        self.assertNotRegex(JOBS["decide"], WRITE)
+        self.assertIn("    permissions:\n      actions: write\n    strategy:", JOBS["dispatch"])
+
+    def test_no_job_checks_out_code_and_the_trigger_is_workflow_call_only(self):
+        self.assertNotIn("actions/checkout", TEXT)
+        head = TEXT.split("\njobs:\n", 1)[0]
+        self.assertRegex(head, r"\non:\n  workflow_call:\n")
+        for trigger in ("pull_request", "push:", "schedule:", "workflow_run:", "workflow_dispatch:"):
+            self.assertNotRegex(head.split("\non:\n", 1)[1], rf"^  {re.escape(trigger)}", trigger)
+
+
+class ActJobTest(unittest.TestCase):
+    ACT = JOBS["act"]
+
+    def test_fast_forward_then_squash_as_the_fallback(self):
+        ff = _wf.step(self.ACT, "Fast-forward (app)")
+        self.assertIn("if: needs.decide.outputs.action == 'merge' && env.WITH_APP == 'true' && "
+                      "needs.decide.outputs.merge_way == 'ff'", ff)
+        self.assertIn("continue-on-error: true", ff)
+        self.assertIn("GH_TOKEN: ${{ steps.app.outputs.token }}", ff)
+        self.assertIn('gh api "repos/$REPO/git/refs/heads/$BASE" -X PATCH -f sha="$HEAD_SHA" -F force=false', ff)
+        self.assertNotIn("force=true", TEXT)
+        squash = _wf.step(self.ACT, "Merge (app)")
+        self.assertIn("(needs.decide.outputs.merge_way != 'ff' || steps.ff.outcome == 'failure')", squash)
+        self.assertIn("--squash --delete-branch --match-head-commit", squash)
+        self.assertLess(self.ACT.index("- name: Fast-forward (app)"), self.ACT.index("- name: Merge (app)"))
+        self.assertIn("    outputs:\n      ff: ${{ steps.ff.outcome }}\n", self.ACT)
+        # Without the app nothing changes: the plain squash and the follow-up.
+        without = _wf.step(self.ACT, "Merge (without app)")
+        self.assertIn("env.WITH_APP != 'true'", without)
+        self.assertNotIn("merge_way", without)
+
+    def test_the_merged_head_is_the_checked_head(self):
+        # The merged head is the checked one from `decide` -- in a dispatched run there is no workflow_run.
+        part = TEXT.split("\n  act:", 1)[1]
+        self.assertNotIn("github.event.workflow_run.head_sha", part)
+        # Fast-forward, squash with and without the app, and `confirm-merged`, which compares the merged head.
+        self.assertEqual(part.count("HEAD_SHA: ${{ needs.decide.outputs.sha }}"), 4)
+
+    def test_which_actions_run_the_job(self):
+        self.assertIn("""if: contains(fromJSON('["merge", "comment", "update", "hold", "wait"]'), needs.decide.outputs.action)""",
+                      self.ACT)
+        token = _wf.step(self.ACT, "App token (only this repository, only the three permissions)")
+        self.assertIn("needs.decide.outputs.action != 'comment' && needs.decide.outputs.action != 'wait'", token)
+        for name in ("permission-contents: write", "permission-pull-requests: write", "permission-workflows: write"):
+            self.assertIn(name, token)
+
+    def test_the_app_prs_release_automation(self):
+        self.assertIn('gh workflow run release.yml --repo "$REPO" --ref "$DEFAULT_BRANCH" -f automatik="$FOLLOW_UP" '
+                      '-f version="$VERSION"', TEXT)
+        self.assertIn("if: needs.decide.outputs.action == 'merge' && needs.decide.outputs.follow_up != ''", TEXT)
+
+    def test_bring_a_dependabot_branch_up_by_merge_commit_never_by_rebase(self):
+        rebase = _wf.step(self.ACT, "Bring an outdated branch up (app)")
+        merge = _wf.step(self.ACT, "Bring a Dependabot branch up (app, merge commit)")
+        self.assertIn("&& !startsWith(needs.decide.outputs.branch, 'dependabot/')", rebase)
+        self.assertEqual(_wf.run_lines(rebase), ['gh pr update-branch "$PR" --repo "$REPO" --rebase'])
+        self.assertIn("if: needs.decide.outputs.action == 'update' && env.WITH_APP == 'true' && "
+                      "startsWith(needs.decide.outputs.branch, 'dependabot/')", merge)
+        self.assertIn("GH_TOKEN: ${{ steps.app.outputs.token }}", merge)
+        self.assertEqual(_wf.run_lines(merge), [
+            'gh api "repos/$REPO/merges" -f base="$BRANCH" -f head="$BASE" '
+            '-f commit_message="Merge $BASE into $BRANCH [dependabot skip]" > /dev/null'])
+        self.assertNotIn("update-branch", merge)
+        # The mark the commit carries is the one the check lets through.
+        self.assertIn("[dependabot skip]", merge)
+
+    def test_hold_explains_and_makes_a_draft(self):
+        hold = _wf.step(self.ACT, "Hold a breaking release (draft)")
+        self.assertIn("if: needs.decide.outputs.action == 'hold'", hold)
+        self.assertIn("GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}", hold)
+        lines = _wf.run_lines(hold)
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0].startswith('gh pr comment "$PR" --repo "$REPO" --body "⏸️ No auto-merge, held as a draft: $REASON.'))
+        self.assertEqual(lines[1], 'GH_TOKEN="${APP_TOKEN:-$GH_TOKEN}" gh pr ready "$PR" --repo "$REPO" --undo')
+        # The comment comes from github-actions[bot] -- the account `already_said` looks for.
+        self.assertIn('select(.user.login == "github-actions[bot]"', TEXT)
+
+    def test_comment_and_label(self):
+        say = _wf.step(self.ACT, "Say why by hand")
+        self.assertIn("if: needs.decide.outputs.action == 'comment'", say)
+        self.assertEqual(_wf.run_lines(say), [
+            'gh pr comment "$PR" --repo "$REPO" --body "⚠️ Not merged automatically: $REASON. Please review and merge by hand."'])
+        label = _wf.step(self.ACT, "Mark the waiting period (label)").split("\n\n", 1)[0]
+        self.assertIn("if: needs.decide.outputs.action == 'wait'", label)
+        self.assertIn('gh api "repos/$REPO/issues/$PR/labels" -f "labels[]=waiting-period"', label)
+        self.assertNotIn("merge", label)
+
+    def test_merge_without_app_in_bash(self):
+        body = _wf.run_block(_wf.step(self.ACT, "Merge (without app)"))
+        sb = Sandbox("merge-")
+        try:
+            sb.stub("gh", '#!/bin/sh\necho "$*" >> "$GH_CALLS"\n')
+            p = sb.run(body, sb.env(PR="7", HEAD_SHA=HEAD))
+            calls = sb.read("calls").splitlines()
+        finally:
+            sb.cleanup()
+        self.assertEqual((p.returncode, calls), (0, [f"pr merge 7 --repo O/repo --squash --delete-branch --match-head-commit {HEAD}"]))
+
+    def test_post_merge_job_dispatches_each_checked_workflow(self):
+        job = JOBS["post-merge"]
+        self.assertIn("    needs: [decide, act]\n", job)
+        for cond in ("needs.act.result == 'success'", "needs.decide.outputs.action == 'merge'",
+                     "needs.decide.outputs.with_app != 'true'", "needs.decide.outputs.post_merge != '[]'"):
+            self.assertIn(cond, job)
+        self.assertIn("workflow: ${{ fromJSON(needs.decide.outputs.post_merge) }}", job)
+        self.assertEqual(_wf.run_lines(job), ['gh workflow run "$WORKFLOW" --repo "$REPO" --ref "$DEFAULT_BRANCH"'])
+        # the list comes checked from decide (valid_inputs) as a JSON array
+        self.assertIn("post_merge: ${{ steps.check.outputs.post_merge }}", TEXT)
+        self.assertIn("with_app: ${{ steps.check.outputs.with_app }}", TEXT)
+
+
+class ConfirmAndDeleteTest(unittest.TestCase):
+    CONFIRM = JOBS["confirm-merged"]
+    DELETE = JOBS["delete-branch"]
+
+    def test_delete_only_after_the_shown_merge(self):
+        self.assertIn("    if: needs.act.outputs.ff == 'success'\n", self.CONFIRM)
+        self.assertIn("    permissions:\n      pull-requests: read\n    outputs:", self.CONFIRM)
+        self.assertIn("    needs: confirm-merged\n    if: needs.confirm-merged.outputs.branch != ''\n", self.DELETE)
+        self.assertIn("    permissions:\n      contents: write\n    steps:", self.DELETE)
+        # One DELETE plus the verdict on its answer (behaviour: the tests below).
+        self.assertEqual(_wf.run_lines(self.DELETE), [
+            'OUT="$(gh api "repos/$REPO/git/refs/heads/$BRANCH" -X DELETE 2>&1)" && exit 0', 'case "$OUT" in',
+            VERDICT_LINE, 'esac', 'echo "$OUT"', 'exit 1'])
+
+    def delete(self, answer: str, rc: int) -> subprocess.CompletedProcess:
+        """The step "Delete the head branch" in real bash with a gh stand-in."""
+        body = "\n".join(_wf.run_lines(self.DELETE))
+        with tempfile.TemporaryDirectory(prefix="delete-") as d:
+            gh = os.path.join(d, "gh")
+            with open(gh, "w", encoding="utf-8") as fh:
+                fh.write('#!/bin/bash\n[ "$*" = "api repos/o/r/git/refs/heads/dependabot/x -X DELETE" ] || exit 99\n'
+                         f"printf %s\\\\n {shlex.quote(answer)} >&2\nexit {rc}\n")
+            os.chmod(gh, 0o755)
+            return subprocess.run(["bash", "-e", "-c", body], capture_output=True, text=True, timeout=30,
+                                  env={"PATH": d + ":" + os.environ["PATH"], "REPO": "o/r", "BRANCH": "dependabot/x"})
+
+    def test_an_already_deleted_branch_is_a_success(self):
+        # Dependabot may delete its branch seconds after the merge: "Reference does not exist (HTTP 422)" is the result.
+        self.assertEqual(self.delete("", 0).returncode, 0)
+        for answer in ("gh: Reference does not exist (HTTP 422)", "gh: Not Found (HTTP 404)"):
+            r = self.delete(answer, 1)
+            self.assertEqual(r.returncode, 0, (answer, r.stdout, r.stderr))
+            self.assertIn("already gone", r.stdout)
+
+    def test_every_other_error_stays_red(self):
+        # No blanket ignore: another 422 text, the right text with another status, 403, 500, an empty answer.
+        for answer in ("gh: Validation Failed (HTTP 422)", "gh: Cannot delete the default branch (HTTP 422)",
+                       "gh: Reference does not exist (HTTP 403)", "gh: Resource not accessible by integration (HTTP 403)",
+                       "gh: Server Error (HTTP 500)", ""):
+            r = self.delete(answer, 1)
+            self.assertEqual(r.returncode, 1, (answer, r.stdout, r.stderr))
+            self.assertIn(answer, r.stdout)
+
+    def confirm(self, *, merged=True, ref="doku/x", sha=HEAD, open_prs=0, branch="doku/x", pr_missing=False):
+        sb = Sandbox("confirm-")
+        try:
+            if not pr_missing:
+                sb.fixture("repos/O/repo/pulls/7", {"merged": merged, "head": {"ref": ref, "sha": sha}})
+            sb.fixture("repos/O/repo/pulls", [{"number": i} for i in range(open_prs)])
+            p = sb.run(_wf.run_block(_wf.step(self.CONFIRM, "PR shown as merged?")),
+                       sb.env(PR="7", HEAD_SHA=HEAD, BRANCH=branch))
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            return sb.read("out"), p.stdout
+        finally:
+            sb.cleanup()
+
+    def test_confirm_merged_in_bash(self):
+        self.assertEqual(self.confirm()[0], "branch=doku/x\n")
+        for kw, part in ((dict(merged=False), "not shown as merged"),
+                         (dict(sha="b" * 40), "not shown as merged"),            # the PR moved on: main got the old head
+                         (dict(ref="doku/y"), "not shown as merged"),
+                         (dict(pr_missing=True), "unreadable"),
+                         (dict(open_prs=1), "open PRs on doku/x as base: 1"),
+                         (dict(branch=""), "no PR or branch")):
+            with self.subTest(**{k: str(v) for k, v in kw.items()}):
+                out, log = self.confirm(**kw)
+                self.assertEqual(out, "")
+                self.assertIn(part, log)
+
+
+class StepShapeTest(unittest.TestCase):
+    def test_collect_lets_only_shas_into_the_matrix(self):
+        """The filter of `collect`, run with jq: junk and blank lines fall out, empty gives []."""
+        command = re.search(r'JSON="\$\((printf .*)\)"\n', TEXT).group(1)
+        a, b = "a" * 40, "0123456789abcdef0123456789abcdef01234567"
+        for heads, want in ((f"{a}\n{b}", f'["{a}","{b}"]'), ("", "[]"),
+                            (f"{a}\n$(rm)\n{a}x\n{a.upper()}", f'["{a}"]')):
+            r = subprocess.run(["bash", "-c", command], env={"HEADS": heads, "PATH": os.environ["PATH"]},
+                               capture_output=True, text=True, timeout=30)
+            self.assertEqual((r.returncode, r.stdout.strip()), (0, want), (heads, r.stderr))
+
+    def test_collect_takes_dependabot_app_and_docs_prs_that_are_no_draft(self):
+        filt = re.search(r"-q '(\.\[\] \| select\(\.head\.repo.*?\.head\.sha)'", TEXT, re.S).group(1)
+
+        def pr(login, ref, sha, draft=False):
+            return {"user": {"login": login}, "draft": draft, "head": {"ref": ref, "sha": sha, "repo": {"full_name": "o/r"}},
+                    "base": {"repo": {"full_name": "o/r"}}}
+        prs = [pr("dependabot[bot]", "dependabot/pip/x", "1"), pr(APP, "pin/x-v1", "2"), pr(APP, "release/v1.0.1", "3"),
+               pr(APP, "other", "4"), pr("octo", "pin/x", "5"),
+               pr("octo", "doku/x", "6"), pr("octo", "docs/x", "7"), pr("octo", "backlog", "8"), pr("octo", "doku/y", "9", True),
+               pr("octo", "feat/x", "10"), pr("octo", "backlog-old", "11"),
+               pr("dependabot[bot]", "dependabot/pip/b", "12", True), pr(APP, "pin/x-1", "13", True)]
+        # A PR from a fork (head repository differs) is never listed.
+        fork = pr("dependabot[bot]", "dependabot/pip/f", "14")
+        fork["head"]["repo"]["full_name"] = "fork/r"
+        r = subprocess.run(["jq", "-r", filt], input=json.dumps(prs + [fork]), capture_output=True, text=True, timeout=30,
+                           env=dict(os.environ, APP_LOGIN=APP))
+        self.assertEqual((r.returncode, r.stdout.split()), (0, ["1", "2", "3", "6", "7", "8"]), r.stderr)
+        self.assertIn('gh workflow run "$FILE" --repo "$REPO" --ref "$GITHUB_REF_NAME" -f head_sha="$SHA"', TEXT)
+        self.assertIn("sha: ${{ fromJSON(needs.collect.outputs.heads) }}", TEXT)
+        self.assertIn("if: needs.collect.outputs.heads != '' && needs.collect.outputs.heads != '[]'", TEXT)
+        self.assertIn("if: github.event_name == 'schedule' && github.event.schedule == '41 */6 * * *'", TEXT)
+
+    def test_shellcheck_over_every_step(self):
+        self.assertIsNotNone(shutil.which("shellcheck"), "shellcheck is missing -- the CI needs it")
+        blocks, lines = [], TEXT.split("\n")
+        for i, z in enumerate(lines):
+            if z.strip() == "run: |":
+                indent = len(z) - len(z.lstrip()) + 2
+                body = []
+                for z2 in lines[i + 1:]:
+                    if z2.strip() and len(z2) - len(z2.lstrip()) < indent:
+                        break
+                    body.append(z2[indent:])
+                blocks.append("\n".join(body))
+        self.assertGreaterEqual(len(blocks), 14)
+        for block in blocks:
+            r = subprocess.run(["shellcheck", "-s", "bash", "-"], input="#!/bin/bash\n" + block, capture_output=True,
+                               text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stdout)
+
+
+class LoadNoteTest(unittest.TestCase):
+    """The step "Load at failure": only in jobs without write permission, last in its job, equal to scripts/load-note.sh."""
+
+    def body_of_script(self) -> str:
+        with open(_wf.LOAD_NOTE, encoding="utf-8") as fh:
+            return fh.read().split("# >>> body\n", 1)[1].split("# <<< body", 1)[0]
+
+    def test_only_in_jobs_without_write_permission(self):
+        with_note = sorted(n for n, b in JOBS.items() if "load-at-failure" in b)
+        self.assertEqual(with_note, ["collect", "confirm-merged", "decide", "rebuild-check"])
+        for name in with_note:
+            self.assertNotRegex(JOBS[name], WRITE, name)
+            self.assertIn("      - name: Load at failure\n        if: failure()\n", JOBS[name])
+            # the last step of the job
+            self.assertNotIn("      - name:", JOBS[name].split("Load at failure", 1)[1])
+
+    def test_every_copy_is_the_body_of_the_script(self):
+        want = self.body_of_script()
+        copies = 0
+        for name, body in JOBS.items():
+            if "# >>> load note" not in body:
+                continue
+            copy = body.split("# >>> load note\n", 1)[1].split("          # <<< load note", 1)[0]
+            self.assertEqual(_wf.dedent(copy), want, name)
+            copies += 1
+        self.assertEqual(copies, 4)
+        self.assertNotIn("${{", want)
+
+    def test_the_note_never_fails_the_job_and_runs_in_bash(self):
+        with tempfile.TemporaryDirectory(prefix="note-") as d:
+            summary = os.path.join(d, "summary")
+            p = subprocess.run(["bash", "-c", self.body_of_script()], capture_output=True, text=True, timeout=30,
+                               env=dict(os.environ, GITHUB_STEP_SUMMARY=summary, RUNNER_NAME="r1"))
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertRegex(p.stdout, r"^load-at-failure: runner=r1 · host=")
+            self.assertIn("::notice title=load-at-failure::", p.stdout)
+            with open(summary, encoding="utf-8") as fh:
+                self.assertIn("load-at-failure: runner=r1", fh.read())
+            # An unwritable summary is no reason to fail.
+            p = subprocess.run(["bash", "-c", self.body_of_script()], capture_output=True, text=True, timeout=30,
+                               env=dict(os.environ, GITHUB_STEP_SUMMARY=os.path.join(d, "no", "such", "dir")))
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("job summary not writable", p.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

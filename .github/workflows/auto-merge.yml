@@ -233,6 +233,8 @@ jobs:
       base: ${{ steps.check.outputs.base }}
       branch: ${{ steps.check.outputs.branch }}
       superseded: ${{ steps.check.outputs.superseded }}
+      with_app: ${{ steps.check.outputs.with_app }}
+      post_merge: ${{ steps.check.outputs.post_merge }}
     steps:
       # Source repository of a pin PR: only its name, for the read token below. The check derives it again from the PR;
       # a wrong name here only means an unreadable changelog, and that holds the PR.
@@ -291,10 +293,13 @@ jobs:
           PIN_ATTACHMENTS: ${{ inputs.pin_attachments }}
           PIN_LINES: ${{ inputs.pin_lines }}
           PIN_FRAGMENTS: ${{ inputs.pin_fragments }}
+          POST_MERGE_WORKFLOWS: ${{ inputs.post_merge_workflows }}
         run: |
           set -euo pipefail
           emit() {
-            { echo "action=$1"; echo "reason=$2"; echo "pr=${PR:-}"; echo "sha=$HEAD_SHA"
+            # shellcheck disable=SC2086  # POST_MERGE_WORKFLOWS is a list (checked by valid_inputs)
+            { echo "action=$1"; echo "reason=$2"; echo "pr=${PR:-}"; echo "sha=$HEAD_SHA"; echo "with_app=$WITH_APP"
+              echo "post_merge=$(printf '%s\n' ${POST_MERGE_WORKFLOWS:-} | jq -Rnc '[inputs | select(. != "")]')"
               echo "follow_up=${FOLLOW_UP:-}"; echo "version=${VERSION:-}"; echo "merge_way=${MERGE_WAY:-squash}"
               echo "base=${BASE_OK:-}"; echo "branch=${BRANCH_OK:-}"; echo "superseded=${SUPERSEDED:-}"; } >> "$GITHUB_OUTPUT"
             echo "$1${2:+: $2}"
@@ -304,7 +309,8 @@ jobs:
           valid_inputs() {
             local w
             for w in $REQUIRED_WORKFLOWS; do [[ "$w" =~ ^[A-Za-z0-9._-]+\.ya?ml$ ]] || { echo "required_workflows: $w"; return 1; }; done
-            [ -n "$REQUIRED_WORKFLOWS" ] || { echo "required_workflows is empty"; return 1; }
+            [ -n "${REQUIRED_WORKFLOWS//[[:space:]]/}" ] || { echo "required_workflows is empty"; return 1; }
+            for w in ${POST_MERGE_WORKFLOWS:-}; do [[ "$w" =~ ^[A-Za-z0-9._-]+\.ya?ml$ ]] || { echo "post_merge_workflows: $w"; return 1; }; done
             case "${DOCS_PR:-}" in ""|off) ;; *) echo "docs_pr: only off"; return 1 ;; esac
             case "${DOCS_LANGUAGE:-}" in ""|de) ;; *) echo "docs_language: only de"; return 1 ;; esac
             case "${APP_PR:-}" in ""|release|pin) ;; *) echo "app_pr: only release or pin"; return 1 ;; esac
@@ -1336,26 +1342,17 @@ jobs:
         run: |
           gh api "repos/$REPO/merges" -f base="$BRANCH" -f head="$BASE" -f commit_message="Merge $BASE into $BRANCH [dependabot skip]" > /dev/null
 
-      # Without the app: merge exactly the checked head, then the post-merge run — what a push to the default branch
-      # starts is dispatched here (a push with the workflow token starts nothing by itself).
-      - name: Merge and dispatch the post-merge run
+      # Without the app: merge exactly the checked head; the job `post-merge` then dispatches what a push to the default
+      # branch would start (a push with the workflow token starts nothing by itself).
+      - name: Merge (without app)
         if: needs.decide.outputs.action == 'merge' && env.WITH_APP != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           PR: ${{ needs.decide.outputs.pr }}
           HEAD_SHA: ${{ needs.decide.outputs.sha }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          POST_MERGE_WORKFLOWS: ${{ inputs.post_merge_workflows }}
         run: |
-          set -euo pipefail
-          for wf in $POST_MERGE_WORKFLOWS; do
-            [[ "$wf" =~ ^[A-Za-z0-9._-]+\.ya?ml$ ]] || { echo "post_merge_workflows: $wf is no workflow file" >&2; exit 1; }
-          done
           gh pr merge "$PR" --repo "$REPO" --squash --delete-branch --match-head-commit "$HEAD_SHA"
-          for wf in $POST_MERGE_WORKFLOWS; do
-            gh workflow run "$wf" --repo "$REPO" --ref "$DEFAULT_BRANCH"
-          done
 
       # Release automation: after the merge dispatch release.yml — `vorbereiten` (Dependabot changed the image: patch
       # release as a PR) or `taggen` (the release PR is merged: set the tag, the tag run builds).
@@ -1418,6 +1415,32 @@ jobs:
         run: |
           gh pr comment "$PR" --repo "$REPO" --body "⏸️ No auto-merge, held as a draft: $REASON. Risky releases are rolled out with a human. To release: take the PR out of the draft and merge it by hand. The auto-merge does not hold it again for this reason."
           GH_TOKEN="${APP_TOKEN:-$GH_TOKEN}" gh pr ready "$PR" --repo "$REPO" --undo
+
+  post-merge:
+    # Without the app, after the merge: one `workflow_dispatch` per workflow a push to the default branch starts (the
+    # list was checked in `decide`). Holds `actions: write` and runs ONLY `gh workflow run`.
+    needs: [decide, act]
+    if: >
+      needs.act.result == 'success' && needs.decide.outputs.action == 'merge' &&
+      needs.decide.outputs.with_app != 'true' && needs.decide.outputs.post_merge != '[]' &&
+      needs.decide.outputs.post_merge != ''
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    strategy:
+      fail-fast: false
+      matrix:
+        workflow: ${{ fromJSON(needs.decide.outputs.post_merge) }}
+    steps:
+      - name: Dispatch the post-merge run
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          WORKFLOW: ${{ matrix.workflow }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          gh workflow run "$WORKFLOW" --repo "$REPO" --ref "$DEFAULT_BRANCH"
 
   confirm-merged:
     # After a fast-forward: GitHub marks the PR as merged by itself once the base contains its head. Only then may the
