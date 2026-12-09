@@ -4,6 +4,7 @@ updates:
   - package-ecosystem: github-actions
     directory: /
     cooldown:
+      exclude: ["Ollornog/*"]
       default-days: 3
     schedule:
       interval: weekly

@@ -1,5 +1,10 @@
-# Dependabot Auto-Merge of this repository: the caller of its own reusable workflow (`./`, the same commit as this file,
-# so the default branch decides about a PR — never the PR's own text).
+# Dependabot Auto-Merge — the caller of the reusable workflow Ollornog/repokit-workflows (auto-merge.yml), built by
+# `repokit automerge` / `repokit sync`. Do not edit by hand: tests/_kit/automerge.py rebuilds it and compares.
+# Free per repo is the block between "per repo: start" and "per repo: end". The commit SHA of the `uses:` line is
+# raised by Dependabot (that bump is merged by a human, never by this workflow); `repokit sync` keeps it.
+# The rules (what merges by itself, what stays with a human) are in docs/auto-merge.md of that repository. Here stays
+# what a called workflow cannot take as input: the triggers (derived from the required workflows), the permissions
+# (the union of what its jobs need) and the concurrency group (one run per head).
 name: Dependabot Auto-Merge
 
 on:  # zizmor: ignore[dangerous-triggers] — no checkout, no PR code; origin checked per API

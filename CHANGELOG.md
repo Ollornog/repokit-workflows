@@ -7,6 +7,15 @@ secrets or permissions a caller has to pass.
 
 ## [Unreleased]
 
+### Added
+
+- The shared test base of repokit (hygiene: no private infrastructure, no secrets, pinned actions, texts, backlog)
+  and a backlog with milestone M-1.
+
+### Changed
+
+- The repository's own Dependabot entry excludes `Ollornog/*` from the cooldown.
+
 ## [1.0.0] - 2026-12-09
 
 ### Added
