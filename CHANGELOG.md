@@ -7,6 +7,8 @@ secrets or permissions a caller has to pass.
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-13
+
 ### Added
 
 - `auto-merge.yml`: input `action_pin_jobs` (`<owner/repo>=<workflow>:<job>`). A Dependabot bump of an action pin
