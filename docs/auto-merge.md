@@ -78,7 +78,9 @@ red, older than 6 h) the stacked one merges and closes it.
 ## Merge way
 
 With the app, a PR that is exactly one commit on top of the base is merged by fast-forward (the base then carries the
-very commit the PR CI checked); otherwise squash. The head branch is deleted only after GitHub shows the PR as merged.
+very commit the PR CI checked); otherwise squash. The head branch is deleted only after GitHub shows the PR as merged,
+and only while it still points at the merged head and no open PR uses it as head: a pin bot may push a new head to the
+same name and open a new PR in the minutes between the merge and the deletion, and that branch stays.
 
 ## Weekly rebuild
 

@@ -7,6 +7,14 @@ secrets or permissions a caller has to pass.
 
 ## [Unreleased]
 
+### Fixed
+
+- `auto-merge.yml`: after a fast-forward merge the head branch is deleted only while it still points at the merged
+  head (`delete-branch` reads the exact ref right before the DELETE) and no open PR uses it as head (`confirm-merged`).
+  A pin bot had pushed a new head to the same branch name and opened a new PR two minutes after the merge; the
+  deletion, which waited for a runner, then removed the new PR's branch and left that PR unmergeable. New output `sha`
+  of `confirm-merged`, no new permission.
+
 ## [1.2.0] - 2026-12-13
 
 ### Added

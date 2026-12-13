@@ -1347,6 +1347,9 @@ class JobRightsTest(unittest.TestCase):
                    'gh api "repos/$REPO/issues/$PR/labels" -f "labels[]=waiting-period"',
                    'gh api "repos/$REPO/git/refs/heads/$BASE"', 'gh api "repos/$REPO/git/refs/heads/$BRANCH"',
                    'gh api "repos/$REPO/merges"',
+                   # `delete-branch` reads the exact ref right before its DELETE: not at the merged head, it stays.
+                   'gh api "repos/$REPO/git/ref/heads/$BRANCH" -q \'.object.sha\' 2>&1', '[ -n "$HEAD_SHA" ]',
+                   '[ "$NOW" = "$HEAD_SHA" ]', '{ echo "branch $BRANCH is not at the merged head', '}',
                    'gh pr close "$BELOW" --repo "$REPO" --delete-branch --comment',
                    'gh pr close "$PR" --repo "$REPO" --comment',
                    # `delete-branch` judges the answer of its one DELETE: an already deleted branch is fine.
@@ -1491,28 +1494,56 @@ class ConfirmAndDeleteTest(unittest.TestCase):
         self.assertIn("    permissions:\n      pull-requests: read\n    outputs:", self.CONFIRM)
         self.assertIn("    needs: confirm-merged\n    if: needs.confirm-merged.outputs.branch != ''\n", self.DELETE)
         self.assertIn("    permissions:\n      contents: write\n    steps:", self.DELETE)
-        # One DELETE plus the verdict on its answer (behaviour: the tests below).
+        # One read of the exact ref, one DELETE plus the verdict on its answer (behaviour: the tests below).
+        self.assertIn("      sha: ${{ steps.merged.outputs.sha }}\n", self.CONFIRM)
+        self.assertIn("          HEAD_SHA: ${{ needs.confirm-merged.outputs.sha }}\n", self.DELETE)
         self.assertEqual(_wf.run_lines(self.DELETE), [
+            'NOW="$(gh api "repos/$REPO/git/ref/heads/$BRANCH" -q \'.object.sha\' 2>&1)" || NOW=""',
+            '[ -n "$HEAD_SHA" ] && [ "$NOW" = "$HEAD_SHA" ] || { echo "branch $BRANCH is not at the merged head '
+            '${HEAD_SHA:-?}, now ${NOW:-gone or unreadable} — it stays"; exit 0; }',
             'OUT="$(gh api "repos/$REPO/git/refs/heads/$BRANCH" -X DELETE 2>&1)" && exit 0', 'case "$OUT" in',
             VERDICT_LINE, 'esac', 'echo "$OUT"', 'exit 1'])
 
-    def delete(self, answer: str, rc: int) -> subprocess.CompletedProcess:
-        """The step "Delete the head branch" in real bash with a gh stand-in."""
+    def delete(self, answer: str, rc: int, now: str | None = HEAD, now_rc: int = 0,
+               head: str = HEAD) -> tuple[subprocess.CompletedProcess, list[str]]:
+        """The step "Delete the head branch" in real bash with a gh stand-in. `now`: what the exact-ref read prints
+        (stdout on success, the error text otherwise), `answer`/`rc`: the answer of the DELETE. Returns the run and the
+        gh calls made."""
         body = "\n".join(_wf.run_lines(self.DELETE))
         with tempfile.TemporaryDirectory(prefix="delete-") as d:
-            gh = os.path.join(d, "gh")
+            gh, calls = os.path.join(d, "gh"), os.path.join(d, "calls")
             with open(gh, "w", encoding="utf-8") as fh:
-                fh.write('#!/bin/bash\n[ "$*" = "api repos/o/r/git/refs/heads/dependabot/x -X DELETE" ] || exit 99\n'
+                fh.write('#!/bin/bash\nprintf "%s\\n" "$*" >> "$CALLS"\n'
+                         'if [ "$*" = "api repos/o/r/git/ref/heads/dependabot/x -q .object.sha" ]; then\n'
+                         f"  printf %s\\\\n {shlex.quote(now or '')}\n  exit {now_rc}\nfi\n"
+                         '[ "$*" = "api repos/o/r/git/refs/heads/dependabot/x -X DELETE" ] || exit 99\n'
                          f"printf %s\\\\n {shlex.quote(answer)} >&2\nexit {rc}\n")
             os.chmod(gh, 0o755)
-            return subprocess.run(["bash", "-e", "-c", body], capture_output=True, text=True, timeout=30,
-                                  env={"PATH": d + ":" + os.environ["PATH"], "REPO": "o/r", "BRANCH": "dependabot/x"})
+            r = subprocess.run(["bash", "-e", "-c", body], capture_output=True, text=True, timeout=30,
+                               env={"PATH": d + ":" + os.environ["PATH"], "REPO": "o/r", "BRANCH": "dependabot/x",
+                                    "HEAD_SHA": head, "CALLS": calls})
+            with open(calls, encoding="utf-8") as fh:
+                return r, fh.read().splitlines()
+
+    def test_a_branch_taken_again_stays(self):
+        # Moved on (a pin bot pushed a new head and opened a new PR before this job got a runner), gone, unreadable, or
+        # no merged head from confirm-merged: no DELETE at all.
+        for kw in (dict(now="b" * 40), dict(now="", now_rc=0), dict(now="gh: Not Found (HTTP 404)", now_rc=1),
+                   dict(now="gh: Server Error (HTTP 500)", now_rc=1), dict(head="")):
+            with self.subTest(**{k: str(v) for k, v in kw.items()}):
+                r, calls = self.delete("", 0, **kw)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("it stays", r.stdout)
+                self.assertEqual(calls, ["api repos/o/r/git/ref/heads/dependabot/x -q .object.sha"])
+        r, calls = self.delete("", 0)
+        self.assertEqual((r.returncode, len(calls)), (0, 2), r.stdout + r.stderr)
+        self.assertEqual(calls[1], "api repos/o/r/git/refs/heads/dependabot/x -X DELETE")
 
     def test_an_already_deleted_branch_is_a_success(self):
         # Dependabot may delete its branch seconds after the merge: "Reference does not exist (HTTP 422)" is the result.
-        self.assertEqual(self.delete("", 0).returncode, 0)
+        self.assertEqual(self.delete("", 0)[0].returncode, 0)
         for answer in ("gh: Reference does not exist (HTTP 422)", "gh: Not Found (HTTP 404)"):
-            r = self.delete(answer, 1)
+            r = self.delete(answer, 1)[0]
             self.assertEqual(r.returncode, 0, (answer, r.stdout, r.stderr))
             self.assertIn("already gone", r.stdout)
 
@@ -1521,16 +1552,20 @@ class ConfirmAndDeleteTest(unittest.TestCase):
         for answer in ("gh: Validation Failed (HTTP 422)", "gh: Cannot delete the default branch (HTTP 422)",
                        "gh: Reference does not exist (HTTP 403)", "gh: Resource not accessible by integration (HTTP 403)",
                        "gh: Server Error (HTTP 500)", ""):
-            r = self.delete(answer, 1)
+            r = self.delete(answer, 1)[0]
             self.assertEqual(r.returncode, 1, (answer, r.stdout, r.stderr))
             self.assertIn(answer, r.stdout)
 
-    def confirm(self, *, merged=True, ref="doku/x", sha=HEAD, open_prs=0, branch="doku/x", pr_missing=False):
+    def confirm(self, *, merged=True, ref="doku/x", sha=HEAD, open_prs=0, branch="doku/x", pr_missing=False,
+                open_heads=0):
         sb = Sandbox("confirm-")
         try:
             if not pr_missing:
                 sb.fixture("repos/O/repo/pulls/7", {"merged": merged, "head": {"ref": ref, "sha": sha}})
             sb.fixture("repos/O/repo/pulls", [{"number": i} for i in range(open_prs)])
+            # open PRs with the branch as head (the exact query, so the base query above does not answer it)
+            sb.fixture(f"repos/O/repo/pulls?state=open&head=O:{branch}&per_page=100",
+                       [{"number": i} for i in range(open_heads)])
             p = sb.run(_wf.run_block(_wf.step(self.CONFIRM, "PR shown as merged?")),
                        sb.env(PR="7", HEAD_SHA=HEAD, BRANCH=branch))
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -1539,12 +1574,14 @@ class ConfirmAndDeleteTest(unittest.TestCase):
             sb.cleanup()
 
     def test_confirm_merged_in_bash(self):
-        self.assertEqual(self.confirm()[0], "branch=doku/x\n")
+        self.assertEqual(self.confirm()[0], f"branch=doku/x\nsha={HEAD}\n")
         for kw, part in ((dict(merged=False), "not shown as merged"),
                          (dict(sha="b" * 40), "not shown as merged"),            # the PR moved on: main got the old head
                          (dict(ref="doku/y"), "not shown as merged"),
                          (dict(pr_missing=True), "unreadable"),
                          (dict(open_prs=1), "open PRs on doku/x as base: 1"),
+                         # taken again: a pin bot pushed a new head to the same name and opened a new PR
+                         (dict(open_heads=1), "open PRs with doku/x as head: 1"),
                          (dict(branch=""), "no PR or branch")):
             with self.subTest(**{k: str(v) for k, v in kw.items()}):
                 out, log = self.confirm(**kw)

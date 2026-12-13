@@ -16,7 +16,8 @@
 # Jobs: `collect` (schedule, read only) lists the heads of open PRs, `dispatch` (actions: write) only runs
 # `gh workflow run` per head, `decide` reads only (API, no checkout, no PR code), `act` holds the write permissions and
 # only runs `gh pr merge`, `gh pr update-branch`, the merge and ref endpoints, `gh workflow run`, `gh pr comment`,
-# `gh pr ready`, `gh pr close` and the label call. `confirm-merged` reads, `delete-branch` only deletes one branch.
+# `gh pr ready`, `gh pr close` and the label call. `confirm-merged` reads, `delete-branch` only deletes one branch, and
+# only while it is at the merged head.
 # `rebuild-check` reads, `rebuild-dispatch` only runs `gh workflow run`. Rule: a job with write permission holds no logic.
 name: auto-merge
 
@@ -1563,8 +1564,9 @@ jobs:
   confirm-merged:
     # After a fast-forward: GitHub marks the PR as merged by itself once the base contains its head. Only then may the
     # head branch go — deleted earlier, GitHub closes the PR unmerged. Read only; the deletion is `delete-branch`. A
-    # branch that is still the base of an open PR stays (GitHub would close that PR). Not merged in time: a warning,
-    # the branch stays.
+    # branch that is still the base of an open PR stays (GitHub would close that PR). A branch that is again the head of
+    # an open PR stays too: a bot (the pin automation of a release) may push a new head to the same name and open a new
+    # PR between the merge and the deletion. Not merged in time: a warning, the branch stays.
     needs: [decide, act]
     if: needs.act.outputs.ff == 'success'
     runs-on: ${{ inputs.runner }}
@@ -1573,6 +1575,7 @@ jobs:
       pull-requests: read
     outputs:
       branch: ${{ steps.merged.outputs.branch }}
+      sha: ${{ steps.merged.outputs.sha }}
     steps:
       - name: PR shown as merged?
         id: merged
@@ -1590,8 +1593,11 @@ jobs:
             if [ "$P" = "true $BRANCH $HEAD_SHA" ]; then
               OPEN="$(gh api "repos/$REPO/pulls?state=open&base=$BRANCH&per_page=100" -q 'length')" || OPEN=""
               if [ "$OPEN" != 0 ]; then echo "::warning::open PRs on $BRANCH as base: ${OPEN:-unreadable} — branch stays"; exit 0; fi
+              OPEN="$(gh api "repos/$REPO/pulls?state=open&head=${REPO%%/*}:$BRANCH&per_page=100" -q 'length')" || OPEN=""
+              if [ "$OPEN" != 0 ]; then echo "::warning::open PRs with $BRANCH as head: ${OPEN:-unreadable} — the branch was taken again, it stays"; exit 0; fi
               echo "#$PR merged by fast-forward — branch $BRANCH goes"
               echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+              echo "sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
               exit 0
             fi
             sleep 10
@@ -1636,7 +1642,8 @@ jobs:
 
   delete-branch:
     # Holds `contents: write` and therefore ONLY deletes the one branch `confirm-merged` named (plain ref form, checked
-    # in `decide`).
+    # in `decide`), and only while it still points at the merged head: a branch that moved on was taken again (a pin
+    # bot pushed a new head and opened a new PR in the minutes before this job got a runner) and stays.
     needs: confirm-merged
     if: needs.confirm-merged.outputs.branch != ''
     runs-on: ${{ inputs.runner }}
@@ -1649,7 +1656,12 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           BRANCH: ${{ needs.confirm-merged.outputs.branch }}
+          HEAD_SHA: ${{ needs.confirm-merged.outputs.sha }}
         run: |
+          # The exact ref (`git/ref`, singular: `git/refs/heads/<name>` answers a prefix match with a list). Not at the
+          # merged head — moved on, gone or unreadable — means the branch stays; read right before the DELETE.
+          NOW="$(gh api "repos/$REPO/git/ref/heads/$BRANCH" -q '.object.sha' 2>&1)" || NOW=""
+          [ -n "$HEAD_SHA" ] && [ "$NOW" = "$HEAD_SHA" ] || { echo "branch $BRANCH is not at the merged head ${HEAD_SHA:-?}, now ${NOW:-gone or unreadable} — it stays"; exit 0; }
           # Dependabot deletes its own branch right after the merge and may be faster: a branch that is already gone is
           # the wanted result. Only that exact answer counts — "Reference does not exist (HTTP 422)" or a plain 404;
           # every other error stays red.
