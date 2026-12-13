@@ -15,6 +15,7 @@ Bump mergt nie der Workflow, den er ändert (siehe [Den Pin heben](#den-pin-hebe
 | [`auto-merge.yml`](../.github/workflows/auto-merge.yml) | Entscheidet und mergt Dependabot-, Release-, Pin- und Doku-PRs; hält Bruch-Releases als Entwurf; wöchentliche Neubau-Prüfung. Regeln: [auto-merge.de.md](auto-merge.de.md) |
 | [`repeat-gate.yml`](../.github/workflows/repeat-gate.yml) | Nächtlicher Wiederholungslauf: Gibt es Neues auf dem Standardzweig seit dem letzten grünen Lauf? |
 | [`repeat-compare.yml`](../.github/workflows/repeat-compare.yml) | Nächtlicher Wiederholungslauf: vergleicht die zwei Durchgänge; einer grün, einer rot ist ein Wackeltest |
+| [`renovate.yml`](../.github/workflows/renovate.yml) | Renovate, vom Repo selbst betrieben; die Renovate-Version steht hier (`renovate.Dockerfile`). Dazu die gemeinsame Basis [`renovate/base.json`](../renovate/base.json). Aufruf: [renovate.de.md](renovate.de.md) |
 
 ## `auto-merge.yml` aufrufen
 

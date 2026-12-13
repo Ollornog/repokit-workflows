@@ -1,0 +1,90 @@
+# Renovate, run by the repository itself — a reusable workflow.
+#
+# For the repositories that let Renovate move what Dependabot cannot (config and reasons stay in the repository's own
+# `.github/renovate.json`, which may extend `renovate/base.json` of this repository). The caller holds the triggers (cron,
+# `workflow_dispatch`, `workflow_run` of its CI for the automerge), the `concurrency` group and the `permissions`; the Renovate
+# version lives HERE, in `renovate.Dockerfile` (raised by Dependabot in one place for every caller, accepted by the job
+# `renovate-pin` of ci.yml) and is read at the commit the caller pins.
+#
+# `docker run` and no renovatebot/github-action: the action only starts this image, which here stands with tag AND digest.
+#
+# TOKEN: the short-lived token of the auto-merge app (secret AUTOMERGE_APP_KEY, the caller's variable with its client id as
+# input). A pull request opened with the workflow token would start no CI ("events triggered by the GITHUB_TOKEN will not
+# create a new workflow run"). Issues: Renovate reads them at the start. Checks and statuses (read): the state of the CI for
+# its automerge.
+#
+# No checkout, no pull request code: Renovate clones the default branch itself through the API.
+name: renovate
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: "Runner label: ubuntu-latest (public repositories) or self-hosted (private); it needs a Docker daemon"
+        type: string
+        default: ubuntu-latest
+      app_client_id:
+        description: "Client id of the GitHub App that opens the pull requests (the caller passes its variable)"
+        type: string
+        required: true
+    secrets:
+      AUTOMERGE_APP_KEY:
+        description: "Private key of the GitHub App"
+        required: true
+
+permissions: {}
+
+jobs:
+  renovate:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 30
+    permissions: {}
+    steps:
+      # The Renovate version of this repository at the pinned commit (a public repository: the workflow token needs no right).
+      - name: Renovate version of this workflow's commit
+        id: image
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WORKFLOWS_REPO: ${{ job.workflow_repository }}
+          WORKFLOWS_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$WORKFLOWS_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && "$WORKFLOWS_SHA" =~ ^[0-9a-f]{40}$ ]] \
+            || { echo "workflow repository or commit not readable" >&2; exit 1; }
+          IMAGE="$(gh api "repos/$WORKFLOWS_REPO/contents/renovate.Dockerfile?ref=$WORKFLOWS_SHA" \
+            -H "Accept: application/vnd.github.raw" | sed -nE 's/^FROM (renovate\/renovate:[0-9][A-Za-z0-9._-]*@sha256:[0-9a-f]{64})[[:space:]]*$/\1/p')"
+          [ -n "$IMAGE" ] || { echo "renovate pin not readable from $WORKFLOWS_REPO renovate.Dockerfile" >&2; exit 1; }
+          echo "renovate image: $IMAGE"
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+      - name: Get the app token (this repository only, only these rights)
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc  # v3.4.0
+        with:
+          client-id: ${{ inputs.app_client_id }}
+          private-key: ${{ secrets.AUTOMERGE_APP_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
+          permission-issues: write
+          permission-checks: read
+          permission-statuses: read
+      - name: Renovate
+        env:
+          RENOVATE_IMAGE: ${{ steps.image.outputs.image }}
+          RENOVATE_TOKEN: ${{ steps.app.outputs.token }}
+          RENOVATE_REPOSITORIES: ${{ github.repository }}
+        # The token goes into the container by name (-e RENOVATE_TOKEN), never as a value on the command line.
+        # RENOVATE_DOCKER_MAX_PAGES=10: Docker Hub answers anonymous tag pages only up to 1000 results; beyond that
+        # Renovate drops all Hub data, no release has a date, and with minimumReleaseAge every golang update stays
+        # pending (measured 2026-11-23). The newest 1000 carry the dates.
+        run: |
+          docker run --rm \
+            -e RENOVATE_TOKEN -e RENOVATE_REPOSITORIES \
+            -e RENOVATE_PLATFORM=github \
+            -e RENOVATE_ONBOARDING=false \
+            -e RENOVATE_REQUIRE_CONFIG=required \
+            -e RENOVATE_PLATFORM_COMMIT=enabled \
+            -e RENOVATE_DOCKER_MAX_PAGES=10 \
+            -e "RENOVATE_GIT_AUTHOR=ollornog-auto-merge[bot] <341139441+ollornog-auto-merge[bot]@users.noreply.github.com>" \
+            -e LOG_LEVEL=info \
+            "$RENOVATE_IMAGE"

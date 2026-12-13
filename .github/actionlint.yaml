@@ -1,6 +1,9 @@
 # actionlint 1.7.12 does not know the job.workflow_* properties yet (the called workflow's own repository and
-# commit, documented in the GitHub contexts reference). Only these two messages, only in this file.
+# commit, documented in the GitHub contexts reference). Only these two messages, only in these files.
 paths:
   .github/workflows/auto-merge.yml:
+    ignore:
+      - 'property "workflow_(repository|sha)" is not defined in object type'
+  .github/workflows/renovate.yml:
     ignore:
       - 'property "workflow_(repository|sha)" is not defined in object type'
