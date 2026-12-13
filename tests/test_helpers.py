@@ -42,7 +42,7 @@ class HelperBlockTest(HelperCase):
                      "semver_break", "pin_source", "added_lines", "changelog_break", "attachment_source",
                      "attachment_expected", "attachments_ok", "docs_path", "only_docs", "is_translation", "language_free",
                      "is_german", "merge_way", "without_date", "wait_left", "first_sighting", "bumps_workflows_repo",
-                     "pin_job", "job_verdict"):
+                     "pin_job", "job_verdict", "young_catchup"):
             r = self.bash(f"type -t {name}")
             self.assertEqual((r.returncode, r.stdout.strip()), (0, "function"), name)
 
@@ -212,6 +212,38 @@ class RedActionTest(HelperCase):
                                   ("12", "true", "update"), ("-1", "true", "comment"), ("1x", "true", "comment")):
             r = self.bash('red_action "$1" "$2"', args=(behind, app))
             self.assertEqual((r.returncode, r.stdout.strip()), (0, want), (behind, app, r.stderr))
+
+
+    def test_red_action_waits_after_a_young_catchup(self):
+        # A red head that is the app's own catch-up of the last 3 h waits (one catch-up per red head and 3 h), whatever
+        # else holds: no catch-up without the app, nothing behind the base, and a head that is no young catch-up goes on.
+        for behind, app, young, want in (("3", "true", "1", "wait"), ("3", "true", "0", "update"),
+                                         ("3", "true", "", "update"), ("0", "true", "1", "comment"),
+                                         ("3", "false", "1", "by_hand"), ("3", "true", "x", "update")):
+            r = self.bash('red_action "$1" "$2" "$3"', args=(behind, app, young))
+            self.assertEqual((r.returncode, r.stdout.strip()), (0, want), (behind, app, young, r.stderr))
+
+    def test_young_catchup(self):
+        import json
+        import time
+        now = int(time.time())
+
+        def commit(author=APP, parents=2, message="Merge main into dependabot/x [dependabot skip]", age=600):
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - age))
+            return json.dumps({"author": {"login": author} if author else None, "parents": [{}] * parents,
+                               "commit": {"message": message, "committer": {"date": stamp}}})
+
+        for name, doc, want in (("young catch-up of the app", commit(), "1"),
+                                ("just inside the window", commit(age=10799), "1"),
+                                ("older than three hours", commit(age=10801), "0"),
+                                ("mark in capitals", commit(message="Merge main [DEPENDABOT SKIP]"), "1"),
+                                ("no mark", commit(message="Merge main into x"), "0"),
+                                ("one parent (a rebase or a plain commit)", commit(parents=1), "0"),
+                                ("another author", commit(author="someone"), "0"),
+                                ("no author (a commit of nobody on GitHub)", commit(author=None), "0"),
+                                ("unreadable", "not json", "0"), ("empty", "", "0")):
+            r = self.bash('young_catchup "$1" "$2"', stdin=doc, args=(APP, str(now)))
+            self.assertEqual((r.returncode, r.stdout.strip()), (0, want), (name, r.stderr))
 
 
 class BranchNameTest(HelperCase):
