@@ -903,6 +903,83 @@ class PinPrFlowTest(unittest.TestCase):
 # ---------------------------------------------------------------------------------------------------------------
 # stacked pin PRs and release attachments against gh stand-ins
 # ---------------------------------------------------------------------------------------------------------------
+class OrphanedPrTest(CheckCase):
+    """An open PR whose head branch was deleted: the commit is on no branch, `commits/<sha>/pulls` is empty (a pin PR sat
+    four days in a fleet repository). The scheduled run dispatches its head; `decide` finds it in the list of open PRs."""
+
+    def orphan(self, *, branch="pin/app", author=APP, ref_exists=False, ref_error=False, draft=False, fork=False,
+               listed=True, env=None):
+        pr = {"number": 41, "head": {"ref": branch, "sha": HEAD, "repo": {"full_name": "O/fork" if fork else REPO}},
+              "base": {"repo": {"full_name": REPO}}, "user": {"login": author}, "draft": draft}
+        sb = Sandbox("orphan-")
+        try:
+            sb.fixture(f"repos/{REPO}/commits/{HEAD}/pulls", [])
+            sb.fixture(f"repos/{REPO}/pulls?state=open&per_page=100", [pr] if listed else [])
+            sb.fixture(f"repos/{REPO}/issues/41/comments", [])
+            ref = f"repos/{REPO}/git/ref/heads/{branch}"
+            if ref_exists:
+                sb.fixture(ref, {"ref": f"refs/heads/{branch}"})
+            elif not ref_error:
+                sb.gone(ref)
+            p = sb.run(SCRIPT, sb.env(REPO=REPO, **{"APP_PR": "pin", **(env or {})}))
+            out = sb.outputs()
+            out.update(log=p.stdout + p.stderr, rc=str(p.returncode), calls=sb.read("calls"))
+            return out
+        finally:
+            sb.cleanup()
+
+    def test_a_pin_pr_without_its_branch_is_closed(self):
+        out = self.orphan()
+        self.assertEqual((out["rc"], out["action"], out["pr"], out["sha"]), ("0", "close", "41", HEAD), out["log"])
+        self.assertIn("pin/app is gone", out["reason"])
+
+    def test_release_and_docs_prs_too(self):
+        self.assertEqual(self.orphan(branch="release/v1.2.3", env={"APP_PR": "release"})["action"], "close")
+        self.assertEqual(self.orphan(branch="docs/x", author="octo")["action"], "close")
+
+    def test_a_dependabot_pr_is_only_reported_never_closed(self):
+        out = self.orphan(branch="dependabot/pip/x-1", author="dependabot[bot]")
+        self.assertEqual((out["action"], out["pr"]), ("comment", "41"), out["log"])
+        # said once: the second run finds its own comment
+        sb_comment = {"user": {"login": "github-actions[bot]"}, "body": "its head branch dependabot/pip/x-1 is gone, so it"
+                                                                      " can never merge — close it, Dependabot opens a new PR"}
+        sb = Sandbox("orphan-")
+        try:
+            pr = {"number": 41, "head": {"ref": "dependabot/pip/x-1", "sha": HEAD, "repo": {"full_name": REPO}},
+                  "base": {"repo": {"full_name": REPO}}, "user": {"login": "dependabot[bot]"}, "draft": False}
+            sb.fixture(f"repos/{REPO}/commits/{HEAD}/pulls", [])
+            sb.fixture(f"repos/{REPO}/pulls?state=open&per_page=100", [pr])
+            sb.fixture(f"repos/{REPO}/issues/41/comments", [sb_comment])
+            sb.gone(f"repos/{REPO}/git/ref/heads/dependabot/pip/x-1")
+            p = sb.run(SCRIPT, sb.env(REPO=REPO))
+            again = sb.outputs()
+        finally:
+            sb.cleanup()
+        self.assertEqual((p.returncode, again["action"]), (0, "nothing"), p.stdout + p.stderr)
+
+    def test_nothing_is_closed_when_it_is_not_safe(self):
+        # the branch exists (the lookup lags), a draft, a fork, a kind the workflow has no case for, no open PR at all
+        for name, kw in {"branch exists": {"ref_exists": True}, "draft": {"draft": True}, "fork": {"fork": True},
+                         "no PR listed": {"listed": False}, "stranger": {"author": "octo", "branch": "feature/x"},
+                         "app PR kind switched off": {"env": {"APP_PR": ""}}}.items():
+            out = self.orphan(**kw)
+            self.assertEqual((out["rc"], out["action"]), ("0", "nothing"), f"{name}: {out['log']}")
+            self.assertIn("no PR for", out["reason"], name)
+
+    def test_an_unreadable_branch_is_an_error_not_a_close(self):
+        out = self.orphan(ref_error=True)
+        self.assertEqual(out["rc"], "1", out["log"])
+        self.assertNotIn("action", out)
+
+    def test_close_runs_in_the_write_job_with_the_workflow_token(self):
+        step = _wf.step(JOBS["act"], "Close a PR whose head branch is gone")
+        self.assertIn("if: needs.decide.outputs.action == 'close'", step)
+        self.assertIn("GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}", step)
+        self.assertEqual(len(_wf.run_lines(step)), 1)
+        self.assertTrue(_wf.run_lines(step)[0].startswith('gh pr close "$PR" --repo "$REPO" --comment "Closed: the head branch'))
+        self.assertNotIn("--delete-branch", step)
+
+
 class StackedPinPrTest(unittest.TestCase):
     """The stacked-PR block of the step in real bash: wait for the PR below while it may still merge."""
 
@@ -1243,6 +1320,7 @@ class JobRightsTest(unittest.TestCase):
                    'gh api "repos/$REPO/git/refs/heads/$BASE"', 'gh api "repos/$REPO/git/refs/heads/$BRANCH"',
                    'gh api "repos/$REPO/merges"',
                    'gh pr close "$BELOW" --repo "$REPO" --delete-branch --comment',
+                   'gh pr close "$PR" --repo "$REPO" --comment',
                    # `delete-branch` judges the answer of its one DELETE: an already deleted branch is fine.
                    'case "$OUT" in', "esac", 'echo "$OUT"', "exit")
         with_write = {n: b for n, b in JOBS.items() if WRITE.search(b)}
@@ -1303,10 +1381,11 @@ class ActJobTest(unittest.TestCase):
         self.assertEqual(part.count("HEAD_SHA: ${{ needs.decide.outputs.sha }}"), 4)
 
     def test_which_actions_run_the_job(self):
-        self.assertIn("""if: contains(fromJSON('["merge", "comment", "update", "hold", "wait"]'), needs.decide.outputs.action)""",
+        self.assertIn("""if: contains(fromJSON('["merge", "comment", "update", "hold", "wait", "close"]'), needs.decide.outputs.action)""",
                       self.ACT)
         token = _wf.step(self.ACT, "App token (only this repository, only the three permissions)")
-        self.assertIn("needs.decide.outputs.action != 'comment' && needs.decide.outputs.action != 'wait'", token)
+        self.assertIn("needs.decide.outputs.action != 'comment' && needs.decide.outputs.action != 'wait' && "
+                      "needs.decide.outputs.action != 'close'", token)
         for name in ("permission-contents: write", "permission-pull-requests: write", "permission-workflows: write"):
             self.assertIn(name, token)
 

@@ -7,6 +7,15 @@ secrets or permissions a caller has to pass.
 
 ## [Unreleased]
 
+### Fixed
+
+- `auto-merge.yml`: an open PR whose head branch was deleted is no longer left alone. The commit is on no branch, so the
+  lookup `commits/<sha>/pulls` was empty ("no PR for <sha>") and the PR could never merge (a pin PR sat four days in a
+  fleet repository). The six-hour run now finds it among the open PRs: the PR of the app and docs PRs are closed with a
+  comment (what opened them makes a new one), a Dependabot PR gets one comment and stays open (closing it would tell
+  Dependabot to skip that version). Only PRs of the repository itself, no drafts, only when the API says 404 for the
+  branch. New decision `close`, new step in `act` (workflow token, no new permission).
+
 ## [1.1.0] - 2026-12-13
 
 ### Added

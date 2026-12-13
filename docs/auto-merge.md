@@ -44,8 +44,17 @@ The workflow comments once per reason and leaves the PR:
 - foreign commits, a fork, an ecosystem or an action no required check verifies;
 - a red required workflow on the current base (on an outdated base the app brings the branch up first);
 - an orphaned Dependabot PR (Dependabot said so, or no entry of `dependabot.yml` creates the branch);
+- a Dependabot PR whose head branch is gone (it can never merge; one comment, closing it would make Dependabot skip
+  that version);
 - a bump of this workflow repository itself;
 - a draft (a hold by a human).
+
+## PRs without a head branch
+
+A PR whose head branch was deleted stays open and can never merge; its commit is on no branch, so the lookup by commit
+finds no PR. The six-hour run lists every open head, finds such a PR among the open PRs and, when the API answers 404
+for the branch, closes a PR of the app or a docs PR with a comment: the release automation (pin PR) or the author opens
+a new one. A Dependabot PR only gets a comment. Drafts, forks and kinds this workflow has no case for are left alone.
 
 ## Holding breaking releases
 
