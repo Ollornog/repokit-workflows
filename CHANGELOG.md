@@ -7,6 +7,8 @@ secrets or permissions a caller has to pass.
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-13
+
 ### Added
 
 - `renovate.yml`: reusable workflow for the repositories that run Renovate themselves (inputs `runner`, `app_client_id`,
