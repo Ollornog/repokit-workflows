@@ -39,7 +39,8 @@ REQUIRED = [
     "scripts/check.sh", "scripts/load-note.sh", "scripts/_residue_check.sh", ".githooks/pre-push",
     "tests/_kit/hygiene.py", "tests/_kit/backlog.py", "tests/_kit/manifest.py",
     "scripts/_backlog.py", "backlog/README-KONVENTION.md", "tests/run_all.py", "tests/test_repo.py",
-    "grype.Dockerfile", "tools/actionlint.Dockerfile",
+    "grype.Dockerfile", "tools/actionlint.Dockerfile", "renovate.Dockerfile", "renovate/base.json",
+    ".github/workflows/renovate.yml", "docs/renovate.md", "i18n/renovate.de.md",
 ]
 missing = hygiene.pruefe_pflichtdateien(str(ROOT), REQUIRED)
 r.check(f"required files present ({len(REQUIRED)})", not missing, " | ".join(missing))
@@ -48,10 +49,11 @@ r.check(f"required files present ({len(REQUIRED)})", not missing, " | ".join(mis
 treffer = hygiene.pruefe_private_infrastruktur(str(ROOT), FILES, POLICY, PROJECTS)
 r.check("no private infrastructure", not treffer, " | ".join(sorted(set(treffer))[:4]))
 adressen = hygiene.pruefe_adressen(str(ROOT), FILES, POLICY, zusaetzliche_hosts=[
-    r"keepachangelog\.com", r"semver\.org", r"(www\.)?contributor-covenant\.org"])
+    r"keepachangelog\.com", r"semver\.org", r"(www\.)?contributor-covenant\.org",
+    r"docs\.renovatebot\.com"])
 r.check("only neutral example addresses", not adressen, " | ".join(sorted(set(adressen))[:4]))
 blank = hygiene.pruefe_blanke_adressen(str(ROOT), FILES, POLICY,
-                                       grundstock=["keepachangelog.com", "semver.org", "contributor-covenant.org",
+                                       grundstock=["keepachangelog.com", "semver.org", "contributor-covenant.org", "docs.renovatebot.com",
                                                    "python.org", "devguide.python.org"])
 r.check("no foreign host names without scheme", not blank, " | ".join(sorted(set(blank))[:4]))
 artefakte = hygiene.pruefe_artefakte(FILES, POLICY)

@@ -15,6 +15,7 @@ merged by the workflow it changes (see [Updating the pin](#updating-the-pin)).
 | [`auto-merge.yml`](.github/workflows/auto-merge.yml) | Decides and merges Dependabot, release, pin and docs PRs; holds breaking releases as drafts; weekly rebuild check. Rules: [docs/auto-merge.md](docs/auto-merge.md) |
 | [`repeat-gate.yml`](.github/workflows/repeat-gate.yml) | Nightly repeat run: anything new on the default branch since the last green run? |
 | [`repeat-compare.yml`](.github/workflows/repeat-compare.yml) | Nightly repeat run: compares the two passes; one green and one red is a flaky test |
+| [`renovate.yml`](.github/workflows/renovate.yml) | Renovate run by the repository itself; the Renovate version lives here (`renovate.Dockerfile`). With the shared preset [`renovate/base.json`](renovate/base.json). How to call: [docs/renovate.md](docs/renovate.md) |
 
 ## Calling `auto-merge.yml`
 

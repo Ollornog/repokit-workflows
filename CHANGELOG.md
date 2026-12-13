@@ -9,6 +9,13 @@ secrets or permissions a caller has to pass.
 
 ### Added
 
+- `renovate.yml`: reusable workflow for the repositories that run Renovate themselves (inputs `runner`, `app_client_id`,
+  secret `AUTOMERGE_APP_KEY`). The caller keeps the triggers, the concurrency group and the permissions; the Renovate
+  version is read from `renovate.Dockerfile` at the commit the caller pins, so Dependabot raises it in one place.
+  The shared preset `renovate/base.json` holds the settings that the repositories had in common (dashboard off, no hourly
+  limit, label, three days of waiting, automerge by Renovate itself). CI job `renovate-pin`: the pinned Renovate
+  validates the preset with `--strict`. See docs/renovate.md.
+
 - CI job `grype-pin` (`tests/grype_pin_abnahme.py`): a bump of the grype pin (`grype.Dockerfile`) is accepted only
   if grype of the new version runs, reports that version and the rebuild check's readers (`behebbare_treffer`,
   `schichten_aus`) understand its JSON report over a pinned old Alpine. Until now only `grype version` ran, so a changed

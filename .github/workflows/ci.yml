@@ -42,3 +42,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 tests/grype_pin_abnahme.py
+
+  # The acceptance of the Renovate pin (renovate.Dockerfile, raised by Dependabot): the pinned image starts and its own
+  # validator accepts the shared preset without a migration note (--strict), so a Renovate version that deprecates an option
+  # of renovate/base.json is red here instead of in every calling repository.
+  renovate-pin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Pinned Renovate validates the shared preset
+        run: |
+          image="$(sed -nE 's/^FROM (renovate\/renovate:[0-9][A-Za-z0-9._-]*@sha256:[0-9a-f]{64})[[:space:]]*$/\1/p' renovate.Dockerfile)"
+          [ -n "$image" ] || { echo "renovate.Dockerfile has no pinned FROM line" >&2; exit 1; }
+          docker run --rm -v "$PWD:/repo:ro" -w /repo "$image" renovate-config-validator --strict renovate/base.json
