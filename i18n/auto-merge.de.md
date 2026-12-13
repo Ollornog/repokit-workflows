@@ -46,8 +46,18 @@ Der Workflow kommentiert einmal je Grund und lässt den PR liegen:
 - fremde Commits, ein Fork, ein Ökosystem oder eine Action, die kein Pflicht-Check abnimmt;
 - ein roter Pflicht-Workflow auf aktueller Basis (auf veralteter Basis zieht die App den Zweig erst nach);
 - ein verwaister Dependabot-PR (Dependabot sagt es selbst, oder kein Eintrag der `dependabot.yml` erzeugt den Zweig);
+- ein Dependabot-PR, dessen Kopf-Zweig fehlt (er kann nie mergen; ein Kommentar, ein Schließen ließe Dependabot diese
+  Version überspringen);
 - ein Bump dieses Workflow-Repos selbst;
 - ein Entwurf (ein Halt durch einen Menschen).
+
+## PRs ohne Kopf-Zweig
+
+Ein PR, dessen Kopf-Zweig gelöscht wurde, bleibt offen und kann nie mergen; sein Commit liegt auf keinem Zweig, die Suche
+über den Commit findet keinen PR. Der Sechs-Stunden-Lauf listet jeden offenen Kopf, findet einen solchen PR unter den
+offenen PRs und schließt ihn mit einem Kommentar, wenn die API für den Zweig 404 meldet, sofern es ein PR der App oder
+ein Doku-PR ist: Die Release-Automatik (Pin-PR) bzw. der Autor legt einen neuen an. Ein Dependabot-PR bekommt nur einen
+Kommentar. Entwürfe, Forks und Arten ohne Fall in diesem Workflow bleiben unberührt.
 
 ## Bruch-Releases halten
 

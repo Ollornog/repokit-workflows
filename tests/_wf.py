@@ -129,6 +129,7 @@ if [ "$1" = api ]; then
   done
   file="$fx/$(printf '%s' "$path" | tr '/?=' '___').json"
   [ -f "$file" ] || file="$fx/$(printf '%s' "${path%%\?*}" | tr '/' '_').json"
+  [ -f "$file" ] || [ ! -f "${file%.json}.404" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
   [ -f "$file" ] || { echo "dummy: unknown $path" >&2; exit 1; }
   if [ -n "$filt" ]; then jq -r "$filt" "$file"; else cat "$file"; fi
 elif [ "$1" = pr ] && [ "$2" = view ]; then
@@ -177,6 +178,12 @@ class Sandbox:
         name = path.replace("/", "_").replace("?", "_").replace("=", "_") + ".json"
         with open(os.path.join(self.fx, name), "w", encoding="utf-8") as fh:
             fh.write(data if isinstance(data, str) else json.dumps(data))
+
+    def gone(self, path: str):
+        """The API answers 404 for this path (a deleted branch)."""
+        name = path.replace("/", "_").replace("?", "_").replace("=", "_") + ".404"
+        with open(os.path.join(self.fx, name), "w", encoding="utf-8") as fh:
+            fh.write("")
 
     def env(self, **extra) -> dict:
         env = dict(os.environ)

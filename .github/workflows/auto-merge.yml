@@ -808,8 +808,42 @@ jobs:
           # <<< helpers
           [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || { emit nothing "no valid head"; exit 0; }
           if ! WRONG="$(valid_inputs)"; then echo "wrong input of the wrapper: $WRONG" >&2; exit 1; fi
+          # One comment per reason is enough; the workflow runs several times per PR.
+          already_said() {
+            [ "$(gh api "repos/$REPO/issues/$PR/comments" --paginate | jq -s --arg g "$1" \
+              '[.[][] | select(.user.login == "github-actions[bot]" and (.body | contains($g)))] | length')" != "0" ]
+          }
+          comment_once() {
+            if already_said "$1"; then emit nothing "$1 (already commented)"; else emit comment "$1"; fi
+          }
           PR="$(gh api "repos/$REPO/commits/$HEAD_SHA/pulls" -q '.[0].number // ""')"
-          [[ "$PR" =~ ^[0-9]+$ ]] || { emit nothing "no PR for $HEAD_SHA"; exit 0; }
+          if ! [[ "$PR" =~ ^[0-9]+$ ]]; then
+            # No PR through the commit: a PR whose head branch was deleted stays open and shows its head here, but the
+            # commit is on no branch any more, so the lookup above is empty and the PR can never merge (a pin PR sat
+            # four days in a fleet repository). The scheduled run lists every open head, so it lands here: close the
+            # PR of the app or a docs PR (what opened it makes a new one), say so on a Dependabot PR (closing it
+            # would tell Dependabot to skip that version). Only a PR of this repository, no draft, a kind this
+            # workflow has a case for, and only when the API says the branch is not there (404).
+            ORPHAN="$(gh api "repos/$REPO/pulls?state=open&per_page=100" --paginate \
+              -q '.[] | select(.head.sha == env.HEAD_SHA and .head.repo.full_name == .base.repo.full_name and (.draft | not)) | "\(.number) \(.head.ref) \(.user.login)"')"
+            ORPHAN="${ORPHAN%%$'\n'*}"
+            ONR=""; OREF=""; OAUTHOR=""
+            read -r ONR OREF OAUTHOR <<<"$ORPHAN" || true
+            if ! [[ "$ONR" =~ ^[0-9]+$ && "$OREF" =~ ^[A-Za-z0-9._/-]+$ ]]; then emit nothing "no PR for $HEAD_SHA"; exit 0; fi
+            OKIND="$(pr_kind "$OAUTHOR" "$OREF" "${APP_PR:-}" "${DOCS_PR:-}")"
+            [ -n "$OKIND" ] || { emit nothing "no PR for $HEAD_SHA"; exit 0; }
+            if OUT="$(gh api "repos/$REPO/git/ref/heads/$OREF" 2>&1)"; then
+              emit nothing "no PR for $HEAD_SHA (#$ONR: branch $OREF exists, the lookup lags)"; exit 0
+            fi
+            case "$OUT" in *"HTTP 404"*) ;; *) echo "branch $OREF not readable: $OUT" >&2; exit 1 ;; esac
+            PR="$ONR"
+            if [ "$OKIND" = dependabot ]; then
+              comment_once "its head branch $OREF is gone, so it can never merge — close it, Dependabot opens a new PR"
+            else
+              emit close "head branch $OREF is gone, so it can never merge"
+            fi
+            exit 0
+          fi
           # Origin per API, never trust the event: author Dependabot (or the app), no fork, open, head unchanged.
           J="$(gh api "repos/$REPO/pulls/$PR")"
           AUTHOR="$(jq -r '.user.login' <<<"$J")"
@@ -820,14 +854,6 @@ jobs:
           [ "$(jq -r '.head.sha' <<<"$J")" = "$HEAD_SHA" ] || { emit nothing "head moved since the run"; exit 0; }
           # A draft is a hold by a human, for every kind of PR.
           [ "$(jq -r '.draft' <<<"$J")" = "false" ] || { emit nothing "draft, no auto-merge"; exit 0; }
-          # One comment per reason is enough; the workflow runs several times per PR.
-          already_said() {
-            [ "$(gh api "repos/$REPO/issues/$PR/comments" --paginate | jq -s --arg g "$1" \
-              '[.[][] | select(.user.login == "github-actions[bot]" and (.body | contains($g)))] | length')" != "0" ]
-          }
-          comment_once() {
-            if already_said "$1"; then emit nothing "$1 (already commented)"; else emit comment "$1"; fi
-          }
           BASE="$(jq -r '.base.ref' <<<"$J")"
           # Bring the head up to the base (with the app): `act` needs base and head branch — a Dependabot branch gets a
           # merge commit marked `[dependabot skip]`, every other branch a rebase.
@@ -1326,7 +1352,7 @@ jobs:
   act:
     timeout-minutes: 10
     needs: decide
-    if: contains(fromJSON('["merge", "comment", "update", "hold", "wait"]'), needs.decide.outputs.action)
+    if: contains(fromJSON('["merge", "comment", "update", "hold", "wait", "close"]'), needs.decide.outputs.action)
     runs-on: ${{ inputs.runner }}
     env:
       WITH_APP: ${{ secrets.AUTOMERGE_APP_KEY != '' && inputs.app_client_id != '' }}
@@ -1339,7 +1365,7 @@ jobs:
     steps:
       - name: App token (only this repository, only the three permissions)
         id: app
-        if: env.WITH_APP == 'true' && needs.decide.outputs.action != 'comment' && needs.decide.outputs.action != 'wait'
+        if: env.WITH_APP == 'true' && needs.decide.outputs.action != 'comment' && needs.decide.outputs.action != 'wait' && needs.decide.outputs.action != 'close'
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc  # v3.4.0
         with:
           client-id: ${{ inputs.app_client_id }}
@@ -1438,6 +1464,17 @@ jobs:
           BELOW: ${{ needs.decide.outputs.superseded }}
         run: |
           gh pr close "$BELOW" --repo "$REPO" --delete-branch --comment "Superseded by #$PR: it was stacked on this PR and carried its commit, and merged after this one lost its right of way: a draft, red or older than 6 h."
+
+      # An orphaned PR: its head branch is gone, it can never merge. Closed with the workflow token; the next run of
+      # what opened it (the release automation for a pin PR) opens a new one.
+      - name: Close a PR whose head branch is gone
+        if: needs.decide.outputs.action == 'close'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR: ${{ needs.decide.outputs.pr }}
+        run: |
+          gh pr close "$PR" --repo "$REPO" --comment "Closed: the head branch of this PR is gone, so it can never merge. The next run of what opened it opens a new PR for the current state."
 
       - name: Say why by hand
         if: needs.decide.outputs.action == 'comment'
