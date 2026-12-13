@@ -376,6 +376,34 @@ class DependabotTest(CheckCase):
         self.assertAction(out, "comment")
         self.assertNotIn("outdated base", out["reason"])
 
+    def test_a_red_head_that_is_a_young_catch_up_waits_for_the_next_one(self):
+        """TinySesam #667: seven catch-ups in three hours, each a full CI run, while the base moved faster than the CI.
+        A red head that is the app's own catch-up of the last 3 h is not brought up again; the six-hourly run does."""
+        behind = good_compare("dependabot[bot]")
+        behind["behind_by"] = 3
+
+        def head_commit(age_s: int, author: str = APP, parents: int = 2) -> dict:
+            when = dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=age_s)
+            return {f"repos/{REPO}/commits/{HEAD}": {
+                "author": {"login": author}, "parents": [{"sha": "d" * 40}, {"sha": BASE_SHA}][:parents],
+                "commit": {"message": "Merge main into dependabot/pip/requests-2.32.6 [dependabot skip]",
+                           "committer": {"date": when.strftime("%Y-%m-%dT%H:%M:%SZ")}}}}
+
+        out = self.run_db([DB_COMMIT, catch_up()], ci="failure", compare=behind, fixtures=head_commit(1800))
+        self.assertAction(out, "nothing")
+        self.assertIn("the head is the app's catch-up of the last 3 h", out["reason"])
+        self.assertEqual((out.get("base", ""), out.get("branch", "")), ("", ""), out["log"])
+        # The window is three hours: an older catch-up, a Dependabot head, another author and a commit that is no
+        # merge are brought up as before.
+        for name, fixture in (("older than 3 h", head_commit(3 * 3600 + 600)), ("not a merge", head_commit(600, parents=1)),
+                              ("another author", head_commit(600, author="dependabot[bot]")), ("unreadable", {})):
+            with self.subTest(name):
+                out = self.run_db([DB_COMMIT, catch_up()], ci="failure", compare=behind, fixtures=fixture)
+                self.assertEqual((out["action"], out["base"], out["branch"]), ("update", "main", self.BRANCH), out["log"])
+        # Only red: a green head that is behind is brought up as before, young catch-up or not.
+        out = self.run_db([DB_COMMIT, catch_up()], merge="BEHIND", fixtures=head_commit(60))
+        self.assertEqual((out["action"], out["reason"]), ("update", "branch outdated"), out["log"])
+
     def test_the_ecosystem_must_be_verified_by_a_required_check(self):
         out = self.run_db(dependabot_commit("requests"), env={"AUTO_ECOSYSTEMS": "github_actions"})
         self.assertAction(out, "comment", 'no required check verifies "pip"')

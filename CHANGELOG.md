@@ -24,6 +24,13 @@ secrets or permissions a caller has to pass.
   Dependabot to skip that version). Only PRs of the repository itself, no drafts, only when the API says 404 for the
   branch. New decision `close`, new step in `act` (workflow token, no new permission).
 
+### Changed
+
+- `auto-merge.yml`: a red Dependabot head that is the app's own catch-up merge of the last three hours is not brought up
+  again; the next catch-up waits for the six-hourly run. On a busy base the red head was brought up after every red
+  workflow (seven catch-ups in three hours in one repository, each a full CI run). A green head that is behind is
+  brought up as before.
+
 ## [1.1.0] - 2026-12-13
 
 ### Added

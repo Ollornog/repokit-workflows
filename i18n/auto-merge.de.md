@@ -44,7 +44,10 @@ Ein Dependabot-PR, der `image_paths` berührt, stößt nach dem Merge `release.y
 Der Workflow kommentiert einmal je Grund und lässt den PR liegen:
 
 - fremde Commits, ein Fork, ein Ökosystem oder eine Action, die kein Pflicht-Check abnimmt;
-- ein roter Pflicht-Workflow auf aktueller Basis (auf veralteter Basis zieht die App den Zweig erst nach);
+- ein roter Pflicht-Workflow auf aktueller Basis (auf veralteter Basis zieht die App den Zweig erst nach, einen
+  Dependabot-Zweig mit einem Merge-Commit der Basis; ist dieser Nachzug schon der Kopf und jünger als drei Stunden,
+  wartet der nächste auf den Lauf alle sechs Stunden, denn jeder startet die ganze CI neu, während eine
+  geschäftige Basis weiterzieht);
 - ein verwaister Dependabot-PR (Dependabot sagt es selbst, oder kein Eintrag der `dependabot.yml` erzeugt den Zweig);
 - ein Dependabot-PR, dessen Kopf-Zweig fehlt (er kann nie mergen; ein Kommentar, ein Schließen ließe Dependabot diese
   Version überspringen);

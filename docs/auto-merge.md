@@ -42,7 +42,9 @@ A Dependabot PR that touches `image_paths` dispatches `release.yml` with `automa
 The workflow comments once per reason and leaves the PR:
 
 - foreign commits, a fork, an ecosystem or an action no required check verifies;
-- a red required workflow on the current base (on an outdated base the app brings the branch up first);
+- a red required workflow on the current base (on an outdated base the app brings the branch up first, a Dependabot
+  branch with a merge commit of the base; when that catch-up is already the head and younger than three hours, the
+  next one waits for the six-hourly run, because each one starts the whole CI again while a busy base moves on);
 - an orphaned Dependabot PR (Dependabot said so, or no entry of `dependabot.yml` creates the branch);
 - a Dependabot PR whose head branch is gone (it can never merge; one comment, closing it would make Dependabot skip
   that version);

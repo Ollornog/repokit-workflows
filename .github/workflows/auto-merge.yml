@@ -333,13 +333,29 @@ jobs:
             case "${APP_PR:-}" in ""|release|pin) ;; *) echo "app_pr: only release or pin"; return 1 ;; esac
             return 0
           }
-          # What to do with a red head? $1 = commits behind the base, $2 = WITH_APP. Output: update | by_hand | comment.
+          # What to do with a red head? $1 = commits behind the base, $2 = WITH_APP, $3 = 1 if the head is the app's own
+          # catch-up of the last three hours (young_catchup). Output: update | wait | by_hand | comment.
+          # `wait`: a catch-up of a red head starts the whole CI again; with a base that moves faster than the CI that
+          # went on for hours (TinySesam #667: seven catch-ups in three hours, each a full CI run). One per three hours;
+          # the six-hourly run brings the next one if the PR is still red and behind.
           red_action() {
             if [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -gt 0 ]; then
-              if [ "$2" = "true" ]; then echo update; else echo by_hand; fi
+              if [ "$2" != "true" ]; then echo by_hand
+              elif [ "${3:-0}" = "1" ]; then echo wait
+              else echo update; fi
             else
               echo comment
             fi
+          }
+          # Is the head the app's own catch-up merge (see CATCH_UP below) written less than three hours ago?
+          # $1 = app login, $2 = now (epoch seconds), stdin = the head commit (`gh api repos/<repo>/commits/<sha>`).
+          # Output 1 or 0; anything unreadable is 0 (then the catch-up goes on as before).
+          young_catchup() {
+            local r
+            r="$(jq -r --arg app "$1" --arg now "$2" '
+              if (.author.login == $app) and ((.parents | length) == 2) and ((.commit.message | test("\\[dependabot skip\\]"; "i"))
+                 and ((($now | tonumber) - (.commit.committer.date | fromdateiso8601)) < 10800)) then 1 else 0 end' 2>/dev/null)" || r=0
+            if [ "$r" = 1 ]; then echo 1; else echo 0; fi
           }
           # Ecosystem in dependabot.yml -> name in the branch (dependabot/<name>/...).
           ecosystem_branch() {
@@ -863,10 +879,14 @@ jobs:
           }
           # Red: check the base first, then judge. A red head behind the base is brought up and judged on the current base.
           on_red() {
-            local behind
+            local behind young=0
             behind="$(gh api "repos/$REPO/compare/$BASE...$HEAD_SHA" -q .behind_by)"
-            case "$(red_action "$behind" "$WITH_APP")" in
+            if [[ "$behind" =~ ^[0-9]+$ ]] && [ "$behind" -gt 0 ] && [ "$WITH_APP" = "true" ] && [[ "$BRANCH" == dependabot/* ]]; then
+              young="$(gh api "repos/$REPO/commits/$HEAD_SHA" | young_catchup "$APP_LOGIN" "$(date +%s)")" || young=0
+            fi
+            case "$(red_action "$behind" "$WITH_APP" "$young")" in
               update) bring_up "$1 on an outdated base ($behind commits behind $BASE)" ;;
+              wait) emit nothing "$1 — the head is the app's catch-up of the last 3 h, the next one waits for the six-hourly run" ;;
               by_hand) comment_once "$1 on an outdated base — without the app nobody brings it up (@dependabot rebase)" ;;
               *) comment_once "$1" ;;
             esac
