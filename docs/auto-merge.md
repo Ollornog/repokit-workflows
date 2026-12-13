@@ -21,7 +21,12 @@ A PR merges once every required workflow ran green for exactly its head and GitH
 
 - **Dependabot:** all commits from Dependabot (or the app's catch-up merge commit), an ecosystem that a required check
   verifies (`auto_ecosystems`), and for GitHub Actions every updated action runs in a required workflow on the PR (or
-  is listed in `post_merge_verified`). Majors merge too.
+  is listed in `post_merge_verified`, or is an action pin listed in `action_pin_jobs`). Majors merge too.
+- **Action pins without `action.yml`:** a repository may pin another repository as an action only to let Dependabot
+  raise it (a trigger, never run), while a required job reads the pin and runs what it names. `action_pin_jobs` lists
+  such pins as `<owner/repo>=<workflow>:<job>`; the workflow must be one of `required_workflows`. A bump of exactly
+  that action counts as verified when the named job ran green on the head; a skipped, red or missing job holds the PR.
+  An action without an entry is held as before.
 - **Release PR of the app** (`app_pr: release`): branch `release/v<version>`, only `release_files`. After the merge
   `release.yml` is dispatched to set the tag.
 - **Pin PR of the app** (`app_pr: pin`): only image pin lines with `pin_prefix`, inventory pins (`pin_lines`,

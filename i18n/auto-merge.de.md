@@ -22,7 +22,13 @@ und:
 
 - **Dependabot:** alle Commits von Dependabot (oder der Nachzug-Merge-Commit der App), ein Ökosystem, das ein
   Pflicht-Check abnimmt (`auto_ecosystems`), und bei GitHub Actions läuft jede gehobene Action in einem
-  Pflicht-Workflow auf dem PR (oder steht in `post_merge_verified`). Auch Majors mergen.
+  Pflicht-Workflow auf dem PR (oder steht in `post_merge_verified`, oder ist ein Action-Pin aus `action_pin_jobs`).
+  Auch Majors mergen.
+- **Action-Pins ohne `action.yml`:** Ein Repository kann ein anderes Repository als Action pinnen, nur damit Dependabot
+  es hebt (ein Auslöser, nie ausgeführt), während ein Pflicht-Job den Pin liest und das Genannte ausführt.
+  `action_pin_jobs` nennt solche Pins als `<owner/repo>=<workflow>:<job>`; der Workflow muss in `required_workflows`
+  stehen. Ein Bump genau dieser Action gilt als abgenommen, wenn der genannte Job auf dem Kopf grün gelaufen ist; ein
+  übersprungener, roter oder fehlender Job hält den PR. Eine Action ohne Eintrag bleibt wie bisher liegen.
 - **Release-PR der App** (`app_pr: release`): Zweig `release/v<version>`, nur `release_files`. Nach dem Merge wird
   `release.yml` angestoßen, um den Tag zu setzen.
 - **Pin-PR der App** (`app_pr: pin`): nur Pin-Zeilen von Abbildern mit `pin_prefix`, Inventar-Pins (`pin_lines`,

@@ -419,6 +419,70 @@ class DependabotTest(CheckCase):
         self.assertIn('action "actions/checkout": verified after the merge', out["log"])
 
 
+    def pin_bump(self, jobs, name="Ollornog/TinySesam", env=None, runs=None, expect_rc=0):
+        """A Dependabot bump of an action pin without action.yml (it runs in no workflow), ci.yml run 11 with `jobs`."""
+        ga_dby = "version: 2\nupdates:\n  - package-ecosystem: github-actions\n    directory: /pin\n"
+        if runs is None:
+            runs = [{"id": i, "path": f".github/workflows/{wf}", "created_at": "2026-11-25T00:00:00Z",
+                     "status": "completed", "conclusion": "success"} for i, wf in ((11, "ci.yml"), (12, "release.yml"))]
+        fixtures = {f"repos/{REPO}/contents/.github/workflows/ci.yml?ref={HEAD}": {"content": b64("x: 1\n")},
+                    f"repos/{REPO}/contents/.github/workflows/release.yml?ref={HEAD}": {"content": b64("x: 1\n")},
+                    f"repos/{REPO}/actions/runs": {"workflow_runs": runs}}
+        if jobs is not None:
+            fixtures[f"repos/{REPO}/actions/runs/11/jobs?per_page=100"] = {
+                "jobs": [{"name": n, "conclusion": c} for n, c in jobs]}
+        return run_check(author="dependabot[bot]", branch="dependabot/github_actions/pin/ollornog/tinysesam-0.38.0",
+                         commits=dependabot_commit(name), dby=ga_dby,
+                         env={"ACTION_PIN_JOBS": "Ollornog/TinySesam=ci.yml:abbild", **(env or {})},
+                         yq={"updates": [{"package-ecosystem": "github-actions", "directory": "/pin"}]},
+                         fixtures=fixtures, expect_rc=expect_rc)
+
+    def test_an_action_pin_is_verified_by_the_named_required_job(self):
+        """`action_pin_jobs`: a pin without action.yml merges when the named job of the green required run is green."""
+        out = self.pin_bump([("lint", "success"), ("abbild", "success")])
+        self.assertAction(out, "merge")
+        self.assertIn('action "Ollornog/TinySesam": verified by the required job abbild of ci.yml', out["log"])
+        self.assertIn('action "Ollornog/TinySesam": required job abbild of ci.yml is green', out["log"])
+        self.assertIn("actions/runs/11/jobs", out["calls"])
+
+    def test_an_action_pin_without_a_green_job_stays(self):
+        """Fail-safe: a skipped, red or missing job, an unreadable run, or no entry for the action holds the PR."""
+        held = 'action "Ollornog/TinySesam" is verified only by the required job abbild of ci.yml, and that did not verify it'
+        for jobs, why in (([("abbild", "skipped")], "job abbild: skipped"),
+                          ([("abbild", "failure"), ("lint", "success")], "job abbild: failure"),
+                          ([("lint", "success"), ("abbild-linien", "success")], "job abbild did not run"),
+                          ([], "job abbild did not run")):
+            with self.subTest(why=why):
+                out = self.pin_bump(jobs)
+                self.assertAction(out, "comment", f"{held} ({why})")
+        # The jobs of the run cannot be read (API error): the step fails, nothing merges.
+        out = self.pin_bump(None, expect_rc=1)
+        self.assertNotIn("action=merge", out["log"])
+        self.assertEqual(out.get("action", ""), "")
+        # The run has no readable id.
+        runs = [{"path": ".github/workflows/ci.yml", "created_at": "2026-11-25T00:00:00Z", "status": "completed",
+                 "conclusion": "success"},
+                {"path": ".github/workflows/release.yml", "created_at": "2026-11-25T00:00:00Z", "status": "completed",
+                 "conclusion": "success"}]
+        out = self.pin_bump([("abbild", "success")], runs=runs)
+        self.assertAction(out, "comment", 'action "Ollornog/TinySesam": the run of ci.yml is not readable')
+        # Another action than the one of the entry: as before, it runs in no required workflow.
+        out = self.pin_bump([("abbild", "success")], name="Ollornog/Other")
+        self.assertAction(out, "comment", 'action "Ollornog/Other" runs in no required workflow on the PR')
+        # Without the entry: as before.
+        out = self.pin_bump([("abbild", "success")], env={"ACTION_PIN_JOBS": ""})
+        self.assertAction(out, "comment", 'action "Ollornog/TinySesam" runs in no required workflow on the PR')
+        # The job is green, but a required workflow is red: red wins, the job is not even asked.
+        runs = [{"id": 11, "path": ".github/workflows/ci.yml", "created_at": "2026-11-25T00:00:00Z",
+                 "status": "completed", "conclusion": "failure"},
+                {"id": 12, "path": ".github/workflows/release.yml", "created_at": "2026-11-25T00:00:00Z",
+                 "status": "completed", "conclusion": "success"}]
+        out = self.pin_bump([("abbild", "success")], runs=runs)
+        self.assertAction(out, "comment")
+        self.assertIn("required workflow ci.yml is red", out["reason"])
+        self.assertNotIn("actions/runs/11/jobs", out["calls"])
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # fast-forward
 # ---------------------------------------------------------------------------------------------------------------

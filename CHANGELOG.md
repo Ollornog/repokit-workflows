@@ -9,6 +9,10 @@ secrets or permissions a caller has to pass.
 
 ### Added
 
+- `auto-merge.yml`: input `action_pin_jobs` (`<owner/repo>=<workflow>:<job>`). A Dependabot bump of an action pin
+  without `action.yml` (a trigger that never runs) counts as verified when the named job of a required workflow ran
+  green on the head; a skipped, red or missing job holds the PR, an action without an entry is held as before.
+
 - The shared test base of repokit (hygiene: no private infrastructure, no secrets, pinned actions, texts, backlog)
   and a backlog with milestone M-1.
 
