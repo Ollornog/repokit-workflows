@@ -26,3 +26,19 @@ jobs:
           persist-credentials: false
       - name: Suite (tests, actionlint, hygiene)
         run: ./scripts/check.sh
+
+  # The acceptance of the grype pin (grype.Dockerfile, raised by Dependabot): grype of the new version from anchore's
+  # GitHub release runs, reports its version, and the readers of the rebuild check understand its JSON report over an
+  # old Alpine. A grype whose report changed shape, or that no longer sees fixes, turns this red instead of making every
+  # weekly rebuild of the calling repositories "no reason".
+  grype-pin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Pinned grype runs and the rebuild check reads its report
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tests/grype_pin_abnahme.py

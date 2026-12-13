@@ -7,6 +7,14 @@ secrets or permissions a caller has to pass.
 
 ## [Unreleased]
 
+### Added
+
+- CI job `grype-pin` (`tests/grype_pin_abnahme.py`): a bump of the grype pin (`grype.Dockerfile`) is accepted only
+  if grype of the new version runs, reports that version and the rebuild check's readers (`behebbare_treffer`,
+  `schichten_aus`) understand its JSON report over a pinned old Alpine. Until now only `grype version` ran, so a changed
+  report form would have turned every weekly rebuild of the calling repositories into "no reason" unnoticed. The judgement
+  is tested offline (`tests/test_grype_abnahme.py`).
+
 ### Fixed
 
 - `auto-merge.yml`: an open PR whose head branch was deleted is no longer left alone. The commit is on no branch, so the
