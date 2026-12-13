@@ -43,6 +43,10 @@ on:
         description: "Actions verified only after the merge, by a post-merge workflow on the default branch"
         type: string
         default: ""
+      action_pin_jobs:
+        description: "Action pins (no action.yml, never run) verified by a required job that reads the pin: <owner/repo>=<workflow>:<job> (space separated)"
+        type: string
+        default: ""
       docs_pr:
         description: "off: no docs fast lane (branches docs/<topic> and backlog)"
         type: string
@@ -284,6 +288,7 @@ jobs:
           REQUIRED_WORKFLOWS: ${{ inputs.required_workflows }}
           AUTO_ECOSYSTEMS: ${{ inputs.auto_ecosystems }}
           POST_MERGE_VERIFIED: ${{ inputs.post_merge_verified }}
+          ACTION_PIN_JOBS: ${{ inputs.action_pin_jobs }}
           DOCS_PR: ${{ inputs.docs_pr }}
           DOCS_LANGUAGE: ${{ inputs.docs_language }}
           APP_PR: ${{ inputs.app_pr }}
@@ -311,6 +316,18 @@ jobs:
             for w in $REQUIRED_WORKFLOWS; do [[ "$w" =~ ^[A-Za-z0-9._-]+\.ya?ml$ ]] || { echo "required_workflows: $w"; return 1; }; done
             [ -n "${REQUIRED_WORKFLOWS//[[:space:]]/}" ] || { echo "required_workflows is empty"; return 1; }
             for w in ${POST_MERGE_WORKFLOWS:-}; do [[ "$w" =~ ^[A-Za-z0-9._-]+\.ya?ml$ ]] || { echo "post_merge_workflows: $w"; return 1; }; done
+            # action_pin_jobs: <owner/repo>=<workflow>:<job>, the workflow a required one, every action once.
+            local seen=" "
+            for w in ${ACTION_PIN_JOBS:-}; do
+              [[ "$w" =~ ^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)=([A-Za-z0-9._-]+\.ya?ml):[A-Za-z0-9._-]+$ ]] \
+                || { echo "action_pin_jobs: $w"; return 1; }
+              case " $REQUIRED_WORKFLOWS " in
+                *" ${BASH_REMATCH[2]} "*) ;;
+                *) echo "action_pin_jobs: ${BASH_REMATCH[2]} is no required workflow"; return 1 ;;
+              esac
+              case "$seen" in *" ${BASH_REMATCH[1]} "*) echo "action_pin_jobs: ${BASH_REMATCH[1]} twice"; return 1 ;; esac
+              seen+="${BASH_REMATCH[1]} "
+            done
             case "${DOCS_PR:-}" in ""|off) ;; *) echo "docs_pr: only off"; return 1 ;; esac
             case "${DOCS_LANGUAGE:-}" in ""|de) ;; *) echo "docs_language: only de"; return 1 ;; esac
             case "${APP_PR:-}" in ""|release|pin) ;; *) echo "app_pr: only release or pin"; return 1 ;; esac
@@ -757,6 +774,28 @@ jobs:
             done
             echo "$result"
           }
+          # Action pin verified by a required job? $1 = action name, then the entries of ACTION_PIN_JOBS
+          # (<owner/repo>=<workflow>:<job>). Output: "<workflow> <job>" of the entry for exactly this action, else nothing.
+          pin_job() {
+            local n="$1" e w
+            shift
+            for e in "$@"; do
+              if [ "${e%%=*}" = "$n" ]; then w="${e#*=}"; echo "${w%%:*} ${w#*:}"; return 0; fi
+            done
+            return 0
+          }
+          # Did the job run green? $1 = job name, stdin = the jobs of the run as "<conclusion> <name>".
+          # Exit 0 only if the job is there and every line of it is a success (skipped, missing or red: exit 1, reason).
+          job_verdict() {
+            local want="$1" c name seen=""
+            while read -r c name; do
+              [ "$name" = "$want" ] || continue
+              seen=1
+              [ "$c" = success ] || { echo "job $want: $c"; return 1; }
+            done
+            [ -n "$seen" ] || { echo "job $want did not run"; return 1; }
+            return 0
+          }
           # Does a Dependabot PR bump this workflow repository? stdin = the dependency names, $1 = WORKFLOWS_REPO.
           bumps_workflows_repo() {
             local n
@@ -895,6 +934,7 @@ jobs:
           REASON=""
           FOLLOW_UP=""
           VERSION=""
+          PIN_CHECKS=""
           if [ "$KIND" = dependabot ]; then
             # Ecosystem from the branch (dependabot/<ecosystem>/...). The update type decides nothing (majors merge
             # too); it only goes into the log.
@@ -966,6 +1006,14 @@ jobs:
                 case " ${POST_MERGE_VERIFIED:-} " in
                   *" $n "*) echo "action \"$n\": verified after the merge (post-merge run)"; continue ;;
                 esac
+                # A pin without action.yml (a Dependabot trigger, never run): verified by the required job the
+                # repository names for exactly this action — checked below, once the required workflows are green.
+                # shellcheck disable=SC2086  # ACTION_PIN_JOBS is a list (checked by valid_inputs)
+                PJ="$(pin_job "$n" ${ACTION_PIN_JOBS:-})"
+                if [ -n "$PJ" ]; then
+                  echo "action \"$n\": verified by the required job ${PJ#* } of ${PJ%% *} (checked after the workflows)"
+                  PIN_CHECKS+="$n $PJ"$'\n'; continue
+                fi
                 REASON="action \"$n\" runs in no required workflow on the PR"; break
               done <<<"$NAMES"
             fi
@@ -1179,6 +1227,19 @@ jobs:
             RESULT="$(jq -r '.conclusion' <<<"$L")"
             [ "$RESULT" = "success" ] || { on_red "required workflow $wf is red ($RESULT)"; exit 0; }
           done
+          # Action pins of ACTION_PIN_JOBS: the named job of the green run must itself be green for this head — a
+          # skipped or missing job verifies nothing (the job's own path filter may have let it pass without the pin).
+          while read -r n w job; do
+            [ -n "$n" ] || continue
+            RUN_ID="$(jq -r --arg p ".github/workflows/$w" '[.[] | select(.path == $p)] | sort_by(.created_at) | last | .id // ""' <<<"$RUNS")"
+            [[ "$RUN_ID" =~ ^[0-9]+$ ]] || { comment_once "action \"$n\": the run of $w is not readable"; exit 0; }
+            JOB_LINES="$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" --paginate -q '.jobs[] | "\(.conclusion) \(.name)"')"
+            if ! WHY="$(job_verdict "$job" <<<"$JOB_LINES")"; then
+              comment_once "action \"$n\" is verified only by the required job $job of $w, and that did not verify it ($WHY)"
+              exit 0
+            fi
+            echo "action \"$n\": required job $job of $w is green"
+          done <<<"$PIN_CHECKS"
           # Merge way: one read of compare base...head, the decision in merge_way. An API error leaves the line empty,
           # and that is squash. Base and branch go into API paths of `act` and `delete-branch` — only in plain ref form.
           decide_merge_way() {

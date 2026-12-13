@@ -184,7 +184,7 @@ class Sandbox:
             PATH=self.bin + os.pathsep + os.environ["PATH"], GH_FIXTURES=self.fx, GH_CALLS=self.calls,
             GH_TOKEN="x", SOURCE_TOKEN="", REPO="O/repo", HEAD_SHA=HEAD, APP_LOGIN=APP,
             WORKFLOWS_REPO="example/shared-workflows", REQUIRED_WORKFLOWS="ci.yml release.yml",
-            AUTO_ECOSYSTEMS="github_actions pip", POST_MERGE_VERIFIED="", DOCS_PR="", DOCS_LANGUAGE="", APP_PR="",
+            AUTO_ECOSYSTEMS="github_actions pip", POST_MERGE_VERIFIED="", ACTION_PIN_JOBS="", DOCS_PR="", DOCS_LANGUAGE="", APP_PR="",
             RELEASE_FILES="", IMAGE_PATHS="", PIN_PREFIX="", PIN_ATTACHMENTS="", PIN_LINES="", PIN_FRAGMENTS="",
             WITH_APP="true", GITHUB_OUTPUT=self.output, GITHUB_STEP_SUMMARY=self.summary, RUNNER_TEMP=self.td)
         env.update(extra)

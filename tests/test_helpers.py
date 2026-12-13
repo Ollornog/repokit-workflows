@@ -41,7 +41,8 @@ class HelperBlockTest(HelperCase):
                      "pr_kind", "touches_image", "only_files", "only_pin_lines", "inventory_pins", "pin_tags", "tag_kind",
                      "semver_break", "pin_source", "added_lines", "changelog_break", "attachment_source",
                      "attachment_expected", "attachments_ok", "docs_path", "only_docs", "is_translation", "language_free",
-                     "is_german", "merge_way", "without_date", "wait_left", "first_sighting", "bumps_workflows_repo"):
+                     "is_german", "merge_way", "without_date", "wait_left", "first_sighting", "bumps_workflows_repo",
+                     "pin_job", "job_verdict"):
             r = self.bash(f"type -t {name}")
             self.assertEqual((r.returncode, r.stdout.strip()), (0, "function"), name)
 
@@ -108,6 +109,57 @@ class ValidInputsTest(HelperCase):
             with self.subTest(**env):
                 r = self.check(**env)
                 self.assertEqual((r.returncode, r.stdout.strip()), (1, text))
+
+
+    def test_action_pin_jobs(self):
+        """`action_pin_jobs`: <owner/repo>=<workflow>:<job>, the workflow one of the required ones, every action once."""
+        for value in ("", "Ollornog/TinySesam=ci.yml:abbild", "o/a=ci.yml:x o/b=release.yml:y-1",
+                      "o.x/a_b=ci.yml:job.2"):
+            with self.subTest(value=value):
+                r = self.check(REQUIRED_WORKFLOWS="ci.yml release.yml", ACTION_PIN_JOBS=value)
+                self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+        for value, text in (("o/a=ci.yml", "action_pin_jobs: o/a=ci.yml"),
+                            ("o/a=ci.yml:", "action_pin_jobs: o/a=ci.yml:"),
+                            ("o/a:ci.yml=x", "action_pin_jobs: o/a:ci.yml=x"),
+                            ("a=ci.yml:x", "action_pin_jobs: a=ci.yml:x"),
+                            ("o/a=ci:x", "action_pin_jobs: o/a=ci:x"),
+                            ("o/a=ci.yml:*", "action_pin_jobs: o/a=ci.yml:*"),
+                            ("o/a=ci.yml:x;id", "action_pin_jobs: o/a=ci.yml:x;id"),
+                            ("o/a=../ci.yml:x", "action_pin_jobs: o/a=../ci.yml:x"),
+                            ("o/a=lint.yml:x", "action_pin_jobs: lint.yml is no required workflow"),
+                            ("o/a=ci.yml:x o/a=release.yml:y", "action_pin_jobs: o/a twice")):
+            with self.subTest(value=value):
+                r = self.check(REQUIRED_WORKFLOWS="ci.yml release.yml", ACTION_PIN_JOBS=value)
+                self.assertEqual((r.returncode, r.stdout.strip()), (1, text))
+
+
+class PinJobTest(HelperCase):
+    """`pin_job` finds the entry of exactly one action; `job_verdict` passes only a job that ran and is green."""
+
+    def test_pin_job(self):
+        entries = ("o/a=ci.yml:abbild", "o/ab=release.yml:other")
+        def pj(name: str) -> str:
+            r = self.bash('pin_job "$@"', args=(name, *entries))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout.strip()
+        self.assertEqual(pj("o/a"), "ci.yml abbild")
+        self.assertEqual(pj("o/ab"), "release.yml other")
+        for name in ("o/x", "o", "o/a/sub", "O/a", "", "o/a=ci.yml:abbild"):
+            self.assertEqual(pj(name), "", name)
+        self.assertEqual(self.bash('pin_job "$@"', args=("o/a",)).stdout, "", "no entries")
+
+    def test_job_verdict(self):
+        def verdict(lines: str, job: str = "abbild") -> tuple[int, str]:
+            r = self.bash('job_verdict "$1"', lines, args=(job,))
+            return r.returncode, r.stdout.strip()
+        self.assertEqual(verdict("success lint\nsuccess abbild\n"), (0, ""))
+        self.assertEqual(verdict("success build (a b)\n", "build (a b)"), (0, ""), "a name with blanks")
+        self.assertEqual(verdict("skipped abbild\nsuccess lint\n"), (1, "job abbild: skipped"))
+        self.assertEqual(verdict("failure abbild\n"), (1, "job abbild: failure"))
+        self.assertEqual(verdict("null abbild\n"), (1, "job abbild: null"))
+        self.assertEqual(verdict("success abbild\nskipped abbild\n"), (1, "job abbild: skipped"), "every line counts")
+        self.assertEqual(verdict("success lint\nsuccess abbild-linien\n"), (1, "job abbild did not run"))
+        self.assertEqual(verdict(""), (1, "job abbild did not run"))
 
 
 class BumpsWorkflowsRepoTest(HelperCase):
