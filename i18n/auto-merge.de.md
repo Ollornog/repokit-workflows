@@ -83,7 +83,9 @@ Vorrang (Entwurf, rot, älter als 6 h), mergt der obere und schließt ihn.
 
 Mit App wird ein PR, der genau ein Commit über der Basis liegt, per Fast-Forward gemergt (die Basis trägt dann genau den
 Commit, den die PR-CI geprüft hat); sonst Squash. Der Kopf-Zweig wird erst gelöscht, wenn GitHub den PR als gemergt
-zeigt.
+zeigt, und nur, solange er noch auf den gemergten Kopf zeigt und kein offener PR ihn als Kopf nutzt: Ein Pin-Bot kann
+in den Minuten zwischen Merge und Löschen einen neuen Kopf unter demselben Namen pushen und einen neuen PR öffnen;
+dieser Zweig bleibt.
 
 ## Wöchentlicher Neubau
 
