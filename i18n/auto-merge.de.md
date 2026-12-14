@@ -12,6 +12,12 @@ Was [`auto-merge.yml`](../.github/workflows/auto-merge.yml) selbst mergt, was es
 - Wenn ein PR den Entwurf verlässt (`pull_request` ready_for_review): Sein Kopf wird sofort geprüft.
 - Alle sechs Stunden (`schedule`): je offenem PR ein Lauf per `workflow_dispatch`, damit ein PR neu geprüft wird, wenn
   sich nur die Welt geändert hat (der Standardzweig wurde grün, ein Check kam spät, die Zehn-Minuten-Frist lief ab).
+- Nach einem abgelehnten Merge (`act`): GitHub hat den Squash abgelehnt, obwohl `decide` den PR mergebar sah, meist
+  weil in derselben Minute ein anderer PR gemergt wurde (mit Branch-Protection, die einen aktuellen Zweig verlangt,
+  liegt der PR dann zurück: „N of N required status checks are expected“). Danach startet nichts mehr einen Lauf für
+  diesen Kopf, und der Sechs-Stunden-Lauf kommt mitunter spät oder gar nicht; daher stößt `act` sofort einen
+  `workflow_dispatch`-Lauf für genau diesen Kopf an, und `decide` zieht den Zweig nach. Ein so angestoßener Lauf stößt
+  keinen weiteren an.
 - Warum nicht `gh pr merge --auto`: Ein Merge mit dem Workflow-Token startet keinen Workflow auf dem Standardzweig. Mit
   der GitHub App startet der Merge-Push sie; ohne App stößt der Workflow die Nachlauf-Workflows selbst an.
 
@@ -32,7 +38,16 @@ und:
 - **Release-PR der App** (`app_pr: release`): Zweig `release/v<version>`, nur `release_files`. Nach dem Merge wird
   `release.yml` angestoßen, um den Tag zu setzen.
 - **Pin-PR der App** (`app_pr: pin`): nur Pin-Zeilen von Abbildern mit `pin_prefix`, Inventar-Pins (`pin_lines`,
-  `pin_fragments`) und Release-Anhänge, deren Hashes zur SHA256SUMS des Release passen (`pin_attachments`).
+  `pin_fragments`), Release-Anhänge, deren Hashes zur SHA256SUMS des Release passen (`pin_attachments`), und Kopien der
+  gepinnten Quelle (`pin_copies`, unten).
+- **Kopien der Quelle im Pin-PR** (`pin_copies`): Ein Repo, das eine Datei einer gepinnten Quelle als Kopie hält (ein
+  Prüf-Gegenstück, das seine CI nicht selbst holen kann, etwa aus einem privaten Repo), lässt den Pin-PR die Kopie mit
+  dem Pin heben. Eintrag `<kopie>=<owner/repo>:<pfad>@<schlüssel>`, `<schlüssel>` einer aus `pin_lines`: Die Kopie gilt
+  nur, wenn der PR genau diesen Schlüssel hebt und ihr Git-Blob am Kopf gleich dem Blob von `<pfad>` in `<owner/repo>`
+  am neuen Pin-Wert ist (gelesen mit einem App-Token für diese Quelle, nur Lesen). Eine Begleitdatei `<datei>=@<schlüssel>`
+  (Herkunftsnotiz) fährt nur mit einer angenommenen Kopie ihres Schlüssels mit, und nur, wenn jede geänderte Zeile eine
+  Zeile `<Feld>: <wert>` ist und eine hinzugefügte den neuen Pin nennt; ihren Inhalt (Commit = Pin, Prüfsumme = Kopie)
+  prüft ein Pflicht-Check des Repos.
 - **Doku-PR:** Zweig `docs/<thema>`, `doku/<thema>` oder `backlog`, Autor mit Schreibrecht, nur Markdown-Doku
   (README/CHANGELOG in der Wurzel, `docs/`, `backlog/`, `i18n/`), und die hinzugefügten Zeilen sind nicht überwiegend
   Deutsch, außer die Datei ist eine Übersetzung (`docs_language: de` erlaubt deutsche Doku).

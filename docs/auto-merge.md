@@ -12,6 +12,11 @@ What [`auto-merge.yml`](../.github/workflows/auto-merge.yml) merges, what it lea
 - When a PR leaves the draft state (`pull_request` ready_for_review): its head is checked at once.
 - Every six hours (`schedule`): one `workflow_dispatch` run per open PR, so that a PR is checked again when only the
   world changed (the default branch turned green, a late check reported, the ten-minute deadline ran out).
+- After a refused merge (`act`): GitHub refused the squash although `decide` saw the PR mergeable, mostly because
+  another PR merged in the same minute (with branch protection that asks for an up-to-date branch the PR is then
+  behind: "N of N required status checks are expected"). Nothing else starts a run for that head any more, and the
+  six-hour run is late or skipped at times, so `act` starts one `workflow_dispatch` run for exactly that head at once;
+  `decide` then brings the branch up. A dispatched run does not start another one.
 - Why not `gh pr merge --auto`: a merge with the workflow token starts no workflow on the default branch. With the
   GitHub App the merge push starts them; without it the workflow dispatches the post-merge workflows itself.
 
@@ -30,7 +35,15 @@ A PR merges once every required workflow ran green for exactly its head and GitH
 - **Release PR of the app** (`app_pr: release`): branch `release/v<version>`, only `release_files`. After the merge
   `release.yml` is dispatched to set the tag.
 - **Pin PR of the app** (`app_pr: pin`): only image pin lines with `pin_prefix`, inventory pins (`pin_lines`,
-  `pin_fragments`) and release attachments whose hashes match the release's SHA256SUMS (`pin_attachments`).
+  `pin_fragments`), release attachments whose hashes match the release's SHA256SUMS (`pin_attachments`) and copies of
+  the pinned source (`pin_copies`, below).
+- **Copies of the source in a pin PR** (`pin_copies`): a repository that keeps a copy of a file of a pinned source (a
+  test counterpart its CI cannot fetch, e.g. from a private repository) lets the pin PR raise the copy with the pin.
+  Entry `<copy>=<owner/repo>:<path>@<key>`, `<key>` one of `pin_lines`: the copy is accepted only when the PR raises
+  that key and the copy's git blob at the head equals the blob of `<path>` in `<owner/repo>` at the new pin value (read
+  with an app token for that source, contents read). An optional companion `<file>=@<key>` (a provenance note) rides
+  along only with an accepted copy of its key, and only when every changed line is a `<Field>: <value>` line and an
+  added one names the new pin; its content (commit = pin, checksum = copy) is for a required check of the repository.
 - **Docs PR:** branch `docs/<topic>`, `doku/<topic>` or `backlog`, author with write access, only Markdown docs (root
   README/CHANGELOG, `docs/`, `backlog/`, `i18n/`), and the added lines are not mostly German unless the file is a
   translation (`docs_language: de` allows German docs).

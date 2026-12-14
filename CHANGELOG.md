@@ -7,6 +7,25 @@ secrets or permissions a caller has to pass.
 
 ## [Unreleased]
 
+### Added
+
+- `auto-merge.yml`: new input `pin_copies` (optional, default empty): a pin PR of the app may raise a copy of a file of
+  its source together with the inventory pin, when the copy's git blob at the head equals the blob of the source file at
+  the new pin value. Entry `<copy>=<owner/repo>:<path>@<key>` (`<key>` one of `pin_lines`), plus an optional companion
+  `<file>=@<key>` (a provenance note: only `<Field>: <value>` lines, one naming the new pin). The source is read with a
+  new app token (contents read, only the source repositories of the entries). A fleet repository keeps such a copy as
+  the test counterpart of a private source; its pin PR was held as "changes more than …" until now. No new permission
+  for callers.
+
+### Fixed
+
+- `auto-merge.yml`: a merge GitHub refuses after `decide` saw the PR mergeable no longer leaves the PR lying. When two
+  PRs merged in the same minute, the second squash met a moved base ("24 of 24 required status checks are expected" with
+  branch protection that asks for an up-to-date branch), and nothing checked that head again until the six-hour run,
+  which GitHub started 14 hours later. `act` now starts one `workflow_dispatch` run for exactly that head at once
+  (`decide` then brings the branch up); a dispatched run does not start another. New output `workflow_file` of `decide`,
+  no new permission (`act` already holds `actions: write`).
+
 ## [1.3.0] - 2026-12-14
 
 ### Fixed

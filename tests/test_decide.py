@@ -876,6 +876,109 @@ class PinPrTest(CheckCase):
         out = pin_run(files=[foreign, self.inv_file(self.INV_A, "alpha_pin_tool")], env=self.INV_ENV)
         self.assertIn("pin PR changes more than pin lines of", out["reason"], out["log"])
 
+    # --- copies of the source (pin_copies)
+    NEW_PIN = "d0fa145c7810a0f45ffb0f4f9a7a9a0095d1b71e"
+    COPY_ENV = {**INV_ENV, "PIN_COPIES": f"tests/tool/core.py=O/tool:src/core.py@alpha_pin_tool tests/tool/ORIGIN=@alpha_pin_tool"}
+    COPY = {"status": "modified", "filename": "tests/tool/core.py", "patch": "@@ -1 +1 @@\n-old = 1\n+new = 2\n"}
+    ORIGIN = {"status": "modified", "filename": "tests/tool/ORIGIN", "patch": (
+        "@@ -1,6 +1,6 @@\n core.py — a copy of the tool, never edited here.\n \n"
+        "-Commit:  6a3b8d46c95ab81b5b6b20e555f3162ce9fff7e2\n+Commit:  d0fa145c7810a0f45ffb0f4f9a7a9a0095d1b71e\n"
+        f"-sha256:  {'1' * 64}\n+sha256:  {'2' * 64}\n"
+        "-Fetched: 2026-12-08 by scripts/vendor.sh\n+Fetched: 2026-12-09 by the pin PR of the tool\n")}
+
+    def copy_run(self, files=None, blob_src="b" * 40, blob_head="b" * 40, env=None):
+        fx = {}
+        if blob_src is not None:
+            fx[f"repos/O/tool/contents/src/core.py?ref={self.NEW_PIN}"] = {"sha": blob_src}
+        if blob_head is not None:
+            fx[f"repos/O/fleet/contents/tests/tool/core.py?ref={HEAD}"] = {"sha": blob_head}
+        if files is None:
+            files = [self.inv_file(self.INV_A, "alpha_pin_tool"), self.FRAGMENT, self.COPY, self.ORIGIN]
+        return pin_run(branch="pin/tool-alpha", files=files, env=self.COPY_ENV if env is None else env, config=None,
+                       fixtures=fx)
+
+    def test_a_copy_equal_to_its_source_at_the_new_pin_merges(self):
+        """FC #1450: the pin bot raised the pin and the test copy of the pinned file with it (and its provenance note);
+        the PR was held as "changes more than …". With pin_copies the copy merges when its blob is the source's blob
+        at the new pin."""
+        out = self.copy_run()
+        self.assertEqual((out["action"], out["reason"]), ("merge", ""), out["log"])
+        self.assertIn(f"copy tests/tool/core.py = O/tool:src/core.py at {self.NEW_PIN[:12]}", out["log"])
+        self.assertIn(f"api repos/O/tool/contents/src/core.py?ref={self.NEW_PIN} -q .sha", out["calls"])
+        self.assertIn(f"api repos/O/fleet/contents/tests/tool/core.py?ref={HEAD} -q .sha", out["calls"])
+        # The companion may stay out; the copy alone merges too.
+        out = self.copy_run(files=[self.inv_file(self.INV_A, "alpha_pin_tool"), self.COPY])
+        self.assertEqual((out["action"], out["reason"]), ("merge", ""), out["log"])
+
+    def test_a_copy_that_differs_or_cannot_be_read_holds(self):
+        out = self.copy_run(blob_head="c" * 40)
+        self.assertAction(out, "comment", f"pin copies: tests/tool/core.py is not O/tool:src/core.py at the new pin {self.NEW_PIN[:12]}")
+        out = self.copy_run(blob_src="main")
+        self.assertAction(out, "comment", f"pin copies: tests/tool/core.py is not O/tool:src/core.py at the new pin {self.NEW_PIN[:12]}")
+        out = self.copy_run(blob_src=None)
+        self.assertAction(out, "comment", f"pin copies: src/core.py of O/tool at {self.NEW_PIN[:12]} is not readable")
+        out = self.copy_run(blob_head=None)
+        self.assertAction(out, "comment", "pin copies: tests/tool/core.py is not readable at the head")
+
+    def test_a_copy_without_its_pin_or_entry_stays_by_hand(self):
+        generic = "pin PR changes more than <folder>/<name>/compose.yaml"
+        cases = {
+            "no pin_copies": dict(env=self.INV_ENV),
+            "the pin of another key": dict(files=[self.inv_file(self.INV_B, "beta_source_sha"), self.COPY]),
+            "no pin line at all": dict(files=[self.FRAGMENT, self.COPY]),
+            "the copy removed": dict(files=[self.inv_file(self.INV_A, "alpha_pin_tool"), {**self.COPY, "status": "removed"}]),
+            "the companion without the copy": dict(files=[self.inv_file(self.INV_A, "alpha_pin_tool"), self.ORIGIN]),
+            "a third file beside the copy": dict(files=[self.inv_file(self.INV_A, "alpha_pin_tool"), self.COPY,
+                                                        {"status": "modified", "filename": "tests/tool/other.py", "patch": "@@\n+x\n"}]),
+        }
+        for name, kw in cases.items():
+            with self.subTest(name):
+                self.assertAction(self.copy_run(**kw), "comment", generic)
+
+    def test_the_companion_only_with_field_lines_that_name_the_pin(self):
+        reason = ("pin copies: tests/tool/ORIGIN (companion of a copy) changes more than <Field>: <value> lines or does not "
+                  f"name the new pin {self.NEW_PIN[:12]}")
+        for name, patch in (("free line", self.ORIGIN["patch"] + "+rm -rf /\n"),
+                            ("old pin", self.ORIGIN["patch"].replace(f"+Commit:  {self.NEW_PIN}", "+Commit:  " + "e" * 40)),
+                            ("no patch", "")):
+            with self.subTest(name):
+                files = [self.inv_file(self.INV_A, "alpha_pin_tool"), self.COPY, {**self.ORIGIN, "patch": patch}]
+                self.assertAction(self.copy_run(files=files), "comment", reason)
+
+    def test_pin_copies_input_is_checked(self):
+        """A wrong entry is a wrong wrapper: the step fails (exit 1), it does not guess."""
+        with self.assertRaisesRegex(AssertionError, r"exit 1, wanted 0\nwrong input of the wrapper: pin_copies: "
+                                                    r"no_such_key is no key of pin_lines"):
+            self.copy_run(env={**self.INV_ENV, "PIN_COPIES": "tests/tool/core.py=O/tool:src/core.py@no_such_key"})
+
+    def test_copies_are_read_with_the_apps_read_token_of_their_source(self):
+        self.assertIn('want="$(GH_TOKEN="${COPY_TOKEN:-$GH_TOKEN}" gh api "repos/$src/contents/$path?ref=$sha" -q .sha', SCRIPT)
+        self.assertIn('have="$(gh api "repos/$REPO/contents/$f?ref=$HEAD_SHA" -q .sha', SCRIPT)
+        decide = JOBS["decide"]
+        self.assertIn("COPY_TOKEN: ${{ steps.copy-token.outputs.token }}", decide)
+        self.assertIn("PIN_COPIES: ${{ inputs.pin_copies }}", _wf.step(decide, "Check origin, verification and required workflows"))
+        token = _wf.step(decide, "App token to read the sources of pin_copies")
+        for line in ("if: steps.copies.outputs.names != ''", "continue-on-error: true",
+                     "repositories: ${{ steps.copies.outputs.names }}", "permission-contents: read"):
+            self.assertIn(line, token)
+        self.assertNotIn(": write", token)
+        self.assertLess(decide.index("id: copies\n"), decide.index("id: copy-token"))
+        self.assertLess(decide.index("id: copy-token"), decide.index("id: check"))
+
+    def test_the_names_for_the_read_token(self):
+        script = _wf.run_block(_wf.step(JOBS["decide"], "Source repositories of pin_copies"))
+        for copies, want in (("a.py=O/tool:a.py@k b.py=O/tool:b.py@k c=@k d.py=O/LinuxTools:x/d.py@j", "tool,LinuxTools"),
+                             ("a.py=P/tool:a.py@k", ""), ("a.py=O/$(id):a.py@k", ""), ("*", ""), ("", "")):
+            sb = Sandbox("copies-")
+            try:
+                p = sb.run(script, sb.env(PIN_COPIES=copies, OWNER="O"))
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertEqual(sb.read("out"), f"names={want}\n", copies)
+            finally:
+                sb.cleanup()
+        cond = _wf.step(JOBS["decide"], "Source repositories of pin_copies").split("env:", 1)[0]
+        self.assertIn("env.WITH_APP == 'true' && inputs.pin_copies != ''", cond)
+
     # --- release attachments in the whole step
     def test_attachments_in_the_whole_step(self):
         sums_files = {"c.py": b"new\n", "k.js": b"k\n"}
@@ -1445,8 +1548,50 @@ class ActJobTest(unittest.TestCase):
         # The merged head is the checked one from `decide` -- in a dispatched run there is no workflow_run.
         part = TEXT.split("\n  act:", 1)[1]
         self.assertNotIn("github.event.workflow_run.head_sha", part)
-        # Fast-forward, squash with and without the app, and `confirm-merged`, which compares the merged head.
-        self.assertEqual(part.count("HEAD_SHA: ${{ needs.decide.outputs.sha }}"), 4)
+        # Fast-forward, squash with and without the app, the new check after a refused merge, and `confirm-merged`,
+        # which compares the merged head.
+        self.assertEqual(part.count("HEAD_SHA: ${{ needs.decide.outputs.sha }}"), 5)
+
+    def test_a_refused_merge_checks_the_head_again_once(self):
+        """TinySesam #667: two PRs merged in the same minute, the squash of the second was refused ("24 of 24 required
+        status checks are expected", the PR BEHIND), and nothing checked the head again until the six-hour run 14 h
+        later. A refused squash (with or without the app) starts one new check of exactly this head at once; a
+        dispatched run does not start another (no loop)."""
+        again = _wf.step(self.ACT, "Check the head again after a refused merge")
+        for cond in ("failure()", "needs.decide.outputs.action == 'merge'", "github.event_name != 'workflow_dispatch'",
+                     "needs.decide.outputs.workflow_file != ''",
+                     "(steps.squash.outcome == 'failure' || steps.squash-plain.outcome == 'failure')"):
+            self.assertIn(cond, again.split("env:", 1)[0])
+        self.assertIn("        id: squash\n", _wf.step(self.ACT, "Merge (app)"))
+        self.assertIn("        id: squash-plain\n", _wf.step(self.ACT, "Merge (without app)"))
+        self.assertNotIn("steps.ff.outcome == 'failure' ||", again)       # a refused fast-forward squashes, no new check
+        self.assertIn("GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}", again)
+        self.assertIn("FILE: ${{ needs.decide.outputs.workflow_file }}", again)
+        self.assertIn("    outputs:\n", JOBS["decide"])
+        self.assertIn("workflow_file: ${{ steps.check.outputs.workflow_file }}", JOBS["decide"])
+        self.assertIn("WORKFLOW_REF: ${{ github.workflow_ref }}", _wf.step(JOBS["decide"], "Check origin, verification and required workflows"))
+        # After every merge step, before the follow-ups.
+        self.assertLess(self.ACT.index("- name: Merge (without app)"), self.ACT.index("- name: Check the head again after a refused merge"))
+        body = _wf.run_block(again)
+        sb = Sandbox("again-")
+        try:
+            sb.stub("gh", '#!/bin/sh\necho "$*" >> "$GH_CALLS"\n')
+            p = sb.run(body, sb.env(FILE="dependabot-auto-merge.yml", DEFAULT_BRANCH="main", HEAD_SHA=HEAD))
+            calls = sb.read("calls").splitlines()
+        finally:
+            sb.cleanup()
+        self.assertEqual((p.returncode, calls), (0, [
+            f"workflow run dependabot-auto-merge.yml --repo O/repo --ref main -f head_sha={HEAD}"]))
+
+    def test_decide_names_the_callers_workflow_file(self):
+        ref = "O/repo/.github/workflows/dependabot-auto-merge.yml@refs/heads/main"
+        out = run_check(env={"WORKFLOW_REF": ref})
+        self.assertEqual((out["action"], out["workflow_file"]), ("merge", "dependabot-auto-merge.yml"), out["log"])
+        # Also when nothing is done (every emit carries it), and empty for a ref of another form.
+        out = run_check(env={"WORKFLOW_REF": ref}, ci_status="in_progress")
+        self.assertEqual((out["action"], out["workflow_file"]), ("nothing", "dependabot-auto-merge.yml"), out["log"])
+        out = run_check(env={"WORKFLOW_REF": "O/repo/.github/workflows/x;y.yml@refs/heads/main"})
+        self.assertEqual((out["action"], out["workflow_file"]), ("merge", ""), out["log"])
 
     def test_which_actions_run_the_job(self):
         self.assertIn("""if: contains(fromJSON('["merge", "comment", "update", "hold", "wait", "close"]'), needs.decide.outputs.action)""",
