@@ -7,6 +7,18 @@ secrets or permissions a caller has to pass.
 
 ## [Unreleased]
 
+### Changed
+
+- `auto-merge.yml`: a Dependabot bump of this workflow repository with a minor or patch step merges like any green
+  bump (decision of 2026-12-14). Until now every such bump was only commented and merged by hand, so that a compromised
+  release could not spread through the auto-merge; each release then meant one hand merge per calling repository. The
+  step must be clear from both sides: Dependabot's update type of every entry of this repository is minor or patch,
+  the diff raises every pin to one commit and one higher version in the same major (0.x never), and that commit is the
+  commit of the version's tag here (read with the caller's token). A major step and anything unclear stay accompanied,
+  with the reason in the comment. The workflows of this repository are skipped in the check that an updated action runs
+  in a required workflow (a reusable workflow is a job, never a step on the PR). No new input, secret or permission. A
+  caller takes the rule with its first bump to this version, which is still accompanied.
+
 ## [1.4.0] - 2026-12-14
 
 ### Added

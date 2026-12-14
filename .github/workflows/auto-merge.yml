@@ -959,6 +959,67 @@ jobs:
             done
             return 1
           }
+          # Update types Dependabot names for this workflow repository: stdin = the commit messages, $1 = WORKFLOWS_REPO.
+          # One line per `updated-dependencies` entry of the repository (name compared without case): its update-type,
+          # or `unknown` when the entry has none. An unindented line ends an entry (`...`, `---`, the next message).
+          workflows_update_types() {
+            local wr="${1,,}" line n="" t=""
+            [ -n "$wr" ] || return 0
+            while IFS= read -r line || [ -n "$line" ]; do
+              if [[ "$line" =~ ^-[[:space:]]+dependency-name:[[:space:]]*([^[:space:]]+) ]]; then
+                if [ "$n" = "$wr" ] || [[ "$n" == "$wr/"* ]]; then echo "${t:-unknown}"; fi
+                n="${BASH_REMATCH[1],,}"; t=""
+              elif [[ "$line" =~ ^[[:space:]]+update-type:[[:space:]]*([^[:space:]]+) ]]; then
+                [ -z "$n" ] || t="${BASH_REMATCH[1]}"
+              elif [[ "$line" =~ ^[^[:space:]] ]]; then
+                if [ "$n" = "$wr" ] || [[ "$n" == "$wr/"* ]]; then echo "${t:-unknown}"; fi
+                n=""; t=""
+              fi
+            done
+            if [ "$n" = "$wr" ] || [[ "$n" == "$wr/"* ]]; then echo "${t:-unknown}"; fi
+            return 0
+          }
+          # The step of a bump of this workflow repository, read from the diff: stdin = the patches of the PR, $1 =
+          # WORKFLOWS_REPO. Every removed and added line that names `<repo>/` (without case) must be a pin
+          # `<repo>/<path>@<40 hex>  # vX.Y.Z`; the added ones agree on one commit and one version, and every old version
+          # is lower in the same major (at least 1: in 0.x a minor may break too). Output `<new sha> v<new> v<old>...`,
+          # exit 0; else the reason, exit 1.
+          workflows_pin_step() {
+            local wr="${1,,}" line low rest sha ver new_sha="" new_ver="" olds="" out a b c x y z o
+            local pin_re='^[^@[:space:]]+@([0-9a-f]{40})[[:space:]]+#[[:space:]]*v([0-9]{1,6})\.([0-9]{1,6})\.([0-9]{1,6})[[:space:]]*$'
+            [ -n "$wr" ] || { echo "no workflow repository"; return 1; }
+            while IFS= read -r line || [ -n "$line" ]; do
+              low="${line,,}"
+              case "$low" in [+-]*"$wr/"*) ;; *) continue ;; esac
+              rest="${low#*"$wr/"}"
+              [[ "$rest" =~ $pin_re ]] || { echo "pin line without commit and version: ${line:1}"; return 1; }
+              sha="${BASH_REMATCH[1]}"
+              ver="$((10#${BASH_REMATCH[2]})).$((10#${BASH_REMATCH[3]})).$((10#${BASH_REMATCH[4]}))"
+              if [ "${low:0:1}" = "+" ]; then
+                if [ -z "$new_sha" ]; then new_sha="$sha"; new_ver="$ver"
+                elif [ "$sha $ver" != "$new_sha $new_ver" ]; then
+                  echo "the new pins differ ($new_sha v$new_ver, $sha v$ver)"; return 1
+                fi
+              else
+                olds+="$ver"$'\n'
+              fi
+            done
+            [ -n "$new_sha" ] || { echo "no new pin in the diff"; return 1; }
+            [ -n "$olds" ] || { echo "no old pin in the diff"; return 1; }
+            IFS=. read -r a b c <<<"$new_ver"
+            [ "$a" -ge 1 ] || { echo "v$new_ver is a 0.x version (any step may break)"; return 1; }
+            out="$new_sha v$new_ver"
+            while IFS= read -r o; do
+              [ -n "$o" ] || continue
+              IFS=. read -r x y z <<<"$o"
+              [ "$x" -eq "$a" ] || { echo "major step v$o → v$new_ver"; return 1; }
+              if [ "$y" -gt "$b" ] || { [ "$y" -eq "$b" ] && [ "$z" -ge "$c" ]; }; then
+                echo "no step up (v$o → v$new_ver)"; return 1
+              fi
+              out+=" v$o"
+            done <<<"$(sort -u <<<"$olds")"
+            echo "$out"
+          }
           # <<< helpers
           WORKFLOW_FILE="$(workflow_file "${WORKFLOW_REF:-}")"
           [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || { emit nothing "no valid head"; exit 0; }
@@ -1177,7 +1238,7 @@ jobs:
           PIN_CHECKS=""
           if [ "$KIND" = dependabot ]; then
             # Ecosystem from the branch (dependabot/<ecosystem>/...). The update type decides nothing (majors merge
-            # too); it only goes into the log.
+            # too); it only goes into the log — except for a bump of this workflow repository (below).
             ECO="${BRANCH#dependabot/}"; ECO="${ECO%%/*}"
             # Orphaned: Dependabot no longer maintains the PR. Two signs: Dependabot says so itself, or no entry of the
             # dependabot.yml on the base fits the branch (own separator: no statement).
@@ -1203,10 +1264,39 @@ jobs:
             TYPES="$(grep -oE 'update-type: version-update:semver-(major|minor|patch)' <<<"$MESSAGES" | sort -u || true)"
             echo "ecosystem: $ECO, update type: ${TYPES:-not readable}"
             NAMES="$(sed -n 's/^[- ]*dependency-name: *//p' <<<"$MESSAGES" | sort -u)"
-            # A bump of this workflow repository is accompanied, never merged by the workflow it changes.
+            # A bump of this workflow repository: a minor or patch step merges like any other green bump (PO 2026-12-14);
+            # a major step and anything unclear stay accompanied (a human merges once the checks are green), so a
+            # compromised or breaking release does not spread through the workflow it changes. Minor/patch needs all of:
+            # Dependabot's update type of every entry of the repository is minor or patch, the diff raises every pin to
+            # one commit and one higher version in the same major, and that commit is the tag of that version.
+            WF_BUMP=""
             if bumps_workflows_repo "$WORKFLOWS_REPO" <<<"$NAMES"; then
-              comment_once "bump of the shared workflows ($WORKFLOWS_REPO): accompanied, merge by hand once the checks are green"
-              exit 0
+              WF_HOLD=""
+              WF_TYPES="$(workflows_update_types "$WORKFLOWS_REPO" <<<"$MESSAGES" | sort -u)"
+              if [ -z "$WF_TYPES" ]; then
+                WF_HOLD="update type not readable"
+              elif grep -qvxE 'version-update:semver-(minor|patch)' <<<"$WF_TYPES"; then
+                WF_HOLD="update type $(paste -sd, - <<<"$WF_TYPES")"
+              elif ! WF_DIFF="$(gh api "repos/$REPO/pulls/$PR/files" --paginate \
+                  -q '.[] | if .patch == null then "!no patch: \(.filename)" else .patch end')"; then
+                WF_HOLD="diff not readable"
+              elif grep -q '^!no patch: ' <<<"$WF_DIFF"; then
+                WF_HOLD="$(sed -n 's/^!//p' <<<"$WF_DIFF" | paste -sd, -)"
+              elif ! WF_STEP="$(workflows_pin_step "$WORKFLOWS_REPO" <<<"$WF_DIFF")"; then
+                WF_HOLD="$WF_STEP"
+              else
+                read -r WF_SHA WF_NEW WF_OLD <<<"$WF_STEP"
+                if ! WF_TAG="$(gh api "repos/$WORKFLOWS_REPO/commits/refs/tags/$WF_NEW" -q .sha)" \
+                   || [ "$WF_TAG" != "$WF_SHA" ]; then
+                  WF_HOLD="the new pin $WF_SHA is not the commit of the tag $WF_NEW"
+                fi
+              fi
+              if [ -n "$WF_HOLD" ]; then
+                comment_once "bump of the shared workflows ($WORKFLOWS_REPO): accompanied ($WF_HOLD), merge by hand once the checks are green"
+                exit 0
+              fi
+              WF_BUMP=1
+              echo "bump of the shared workflows ($WORKFLOWS_REPO): $WF_OLD → $WF_NEW (tag = $WF_SHA), minor or patch — merges like any green bump"
             fi
             # Foreign commits hold the PR. One exception: the merge commit the app adds to bring a Dependabot branch up
             # to the base — author the app, two parents, `[dependabot skip]` in the message, and its second parent already
@@ -1240,6 +1330,11 @@ jobs:
               [ -n "$NAMES" ] || REASON="updated actions not readable"
               while IFS= read -r n; do
                 [ -z "$n" ] && continue
+                # The shared workflows themselves (a minor or patch step, see above): their own release CI verified
+                # them, and they run in no workflow on the PR (a reusable workflow is a job, not a step).
+                if [ -n "$WF_BUMP" ] && bumps_workflows_repo "$WORKFLOWS_REPO" <<<"$n"; then
+                  echo "action \"$n\": the shared workflows, a minor or patch step of a tagged release"; continue
+                fi
                 grep -qxE "${n//./\\.}(/.*)?" <<<"$RUNNING" && continue
                 # Verified after the merge: only what the repository enters that way (the kit checks that the action
                 # stands in a post-merge workflow).

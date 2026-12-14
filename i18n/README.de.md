@@ -35,8 +35,11 @@ Ausdruck). Beispiel: [englische README](../README.md#calling-the-nightly-repeat-
   GitHub folgt auch keiner Weiterleitung umbenannter Repos.
 - Dependabot (`github-actions`) hebt SHA und Kommentar in allen Aufrufern eines Repos in einem PR. Dieses Repo von der
   Wartezeit ausnehmen (`cooldown: exclude: ["Ollornog/*"]`), sonst kommt drei Tage lang kein PR.
-- `auto-merge.yml` mergt nie einen Dependabot-PR, der sein eigenes Repo hebt: Es kommentiert, und ein Mensch mergt,
-  sobald die Checks grün sind. Ein kompromittiertes Release kann sich so nicht über den Auto-Merge selbst verbreiten.
+- `auto-merge.yml` mergt einen Dependabot-PR, der sein eigenes Repo hebt, nur bei einem Minor- oder Patch-Sprung auf
+  ein getaggtes Release (Entscheidung vom 2026-12-14, Einzelheiten in [auto-merge.de.md](auto-merge.de.md#was-selbst-mergt)).
+  Ein Major- oder unklarer Sprung bekommt einen Kommentar, und ein Mensch mergt, sobald die Checks grün sind: Ein
+  kompromittiertes oder brechendes Release kann sich so nicht über den Auto-Merge selbst verbreiten. Ein Aufrufer
+  übernimmt die neue Regel mit seinem ersten Bump auf 1.5.0, der noch begleitet ist.
 
 ## Sicherheit
 
