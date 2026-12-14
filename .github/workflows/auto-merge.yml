@@ -84,6 +84,10 @@ on:
         description: "Folder in which a pin PR may add a <name>.md changelog fragment"
         type: string
         default: ""
+      pin_copies:
+        description: "Copies a pin PR may carry, each equal to its source at the new inventory pin: <copy>=<owner/repo>:<path>@<key>, and its companion file <file>=@<key> (space separated)"
+        type: string
+        default: ""
       app_client_id:
         description: "Client ID of the GitHub App (pass vars.AUTOMERGE_APP_CLIENT_ID); empty = without the app"
         type: string
@@ -240,6 +244,7 @@ jobs:
       superseded: ${{ steps.check.outputs.superseded }}
       with_app: ${{ steps.check.outputs.with_app }}
       post_merge: ${{ steps.check.outputs.post_merge }}
+      workflow_file: ${{ steps.check.outputs.workflow_file }}
     steps:
       # Source repository of a pin PR: only its name, for the read token below. The check derives it again from the PR;
       # a wrong name here only means an unreadable changelog, and that holds the PR.
@@ -276,11 +281,44 @@ jobs:
           owner: ${{ github.repository_owner }}
           repositories: ${{ steps.source.outputs.name }}
           permission-contents: read
+      # Source repositories of `pin_copies` (only the input, never PR data): the names of this owner, for the read token
+      # below. A copy whose source stays unreadable holds the PR.
+      - name: Source repositories of pin_copies
+        id: copies
+        if: >
+          env.WITH_APP == 'true' && inputs.pin_copies != '' && (github.event_name != 'workflow_run' ||
+          startsWith(github.event.workflow_run.head_branch, 'pin/'))
+        env:
+          PIN_COPIES: ${{ inputs.pin_copies }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          set -f
+          NAMES=""
+          for e in $PIN_COPIES; do
+            if [[ "$e" =~ ^[^=@]+=([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+):[^@]+@[A-Za-z_][A-Za-z0-9_]*$ ]] && [ "${BASH_REMATCH[1]}" = "$OWNER" ]; then
+              case ",$NAMES," in *",${BASH_REMATCH[2]},"*) ;; *) NAMES+="${NAMES:+,}${BASH_REMATCH[2]}" ;; esac
+            fi
+          done
+          echo "source repositories of the copies: ${NAMES:-none}"
+          echo "names=$NAMES" >> "$GITHUB_OUTPUT"
+      - name: App token to read the sources of pin_copies
+        id: copy-token
+        if: steps.copies.outputs.names != ''
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc  # v3.4.0
+        with:
+          client-id: ${{ inputs.app_client_id }}
+          private-key: ${{ secrets.AUTOMERGE_APP_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.copies.outputs.names }}
+          permission-contents: read
       - name: Check origin, verification and required workflows
         id: check
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SOURCE_TOKEN: ${{ steps.source-token.outputs.token }}
+          COPY_TOKEN: ${{ steps.copy-token.outputs.token }}
           REPO: ${{ github.repository }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha || github.event.pull_request.head.sha || inputs.head_sha }}
           APP_LOGIN: ${{ inputs.app_login }}
@@ -299,7 +337,10 @@ jobs:
           PIN_ATTACHMENTS: ${{ inputs.pin_attachments }}
           PIN_LINES: ${{ inputs.pin_lines }}
           PIN_FRAGMENTS: ${{ inputs.pin_fragments }}
+          PIN_COPIES: ${{ inputs.pin_copies }}
           POST_MERGE_WORKFLOWS: ${{ inputs.post_merge_workflows }}
+          # The caller's workflow file: `act` starts it again for this head after a refused merge.
+          WORKFLOW_REF: ${{ github.workflow_ref }}
         run: |
           set -euo pipefail
           emit() {
@@ -307,7 +348,8 @@ jobs:
             { echo "action=$1"; echo "reason=$2"; echo "pr=${PR:-}"; echo "sha=$HEAD_SHA"; echo "with_app=$WITH_APP"
               echo "post_merge=$(printf '%s\n' ${POST_MERGE_WORKFLOWS:-} | jq -Rnc '[inputs | select(. != "")]')"
               echo "follow_up=${FOLLOW_UP:-}"; echo "version=${VERSION:-}"; echo "merge_way=${MERGE_WAY:-squash}"
-              echo "base=${BASE_OK:-}"; echo "branch=${BRANCH_OK:-}"; echo "superseded=${SUPERSEDED:-}"; } >> "$GITHUB_OUTPUT"
+              echo "base=${BASE_OK:-}"; echo "branch=${BRANCH_OK:-}"; echo "superseded=${SUPERSEDED:-}"
+              echo "workflow_file=${WORKFLOW_FILE:-}"; } >> "$GITHUB_OUTPUT"
             echo "$1${2:+: $2}"
           }
           # >>> helpers (plain bash without API, tested in tests/test_helpers.py)
@@ -332,6 +374,37 @@ jobs:
             case "${DOCS_PR:-}" in ""|off) ;; *) echo "docs_pr: only off"; return 1 ;; esac
             case "${DOCS_LANGUAGE:-}" in ""|de) ;; *) echo "docs_language: only de"; return 1 ;; esac
             case "${APP_PR:-}" in ""|release|pin) ;; *) echo "app_pr: only release or pin"; return 1 ;; esac
+            # pin_copies: <copy>=<owner/repo>:<path>@<key> or <file>=@<key>; the key one of pin_lines, a companion only
+            # beside a copy of its key, every file once and none a file of pin_lines.
+            local copies=" " companions="" files=" " k pkeys=" " pfiles=" " e2
+            for e2 in ${PIN_LINES:-}; do pkeys+="${e2#*=} "; pfiles+="${e2%%=*} "; done
+            for w in ${PIN_COPIES:-}; do
+              if [[ "$w" =~ ^([A-Za-z0-9_][A-Za-z0-9._/-]*)=[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+:[A-Za-z0-9_][A-Za-z0-9._/-]*@([A-Za-z_][A-Za-z0-9_]*)$ ]]; then
+                copies+="${BASH_REMATCH[2]} "
+              elif [[ "$w" =~ ^([A-Za-z0-9_][A-Za-z0-9._/-]*)=@([A-Za-z_][A-Za-z0-9_]*)$ ]]; then
+                companions+="${BASH_REMATCH[2]} "
+              else
+                echo "pin_copies: $w"; return 1
+              fi
+              [[ "$w" != *..* ]] || { echo "pin_copies: $w"; return 1; }
+              [ "${APP_PR:-}" = pin ] || { echo "pin_copies: only with app_pr pin"; return 1; }
+              k="${BASH_REMATCH[2]}"
+              case "$pkeys" in *" $k "*) ;; *) echo "pin_copies: $k is no key of pin_lines"; return 1 ;; esac
+              case "$pfiles" in *" ${BASH_REMATCH[1]} "*) echo "pin_copies: ${BASH_REMATCH[1]} is a file of pin_lines"; return 1 ;; esac
+              case "$files" in *" ${BASH_REMATCH[1]} "*) echo "pin_copies: ${BASH_REMATCH[1]} twice"; return 1 ;; esac
+              files+="${BASH_REMATCH[1]} "
+            done
+            for k in $companions; do
+              case "$copies" in *" $k "*) ;; *) echo "pin_copies: the companion of $k has no copy of $k"; return 1 ;; esac
+            done
+            return 0
+          }
+          # The caller's workflow file from github.workflow_ref (<owner>/<repo>/.github/workflows/<file>@<ref>): only the
+          # file name, only in plain form; anything else is empty (then nobody starts the check again).
+          workflow_file() {
+            local f="${1%%@*}"
+            f="${f##*/}"
+            if [[ "$f" =~ ^[A-Za-z0-9._-]+\.ya?ml$ ]]; then echo "$f"; fi
             return 0
           }
           # What to do with a red head? $1 = commits behind the base, $2 = WITH_APP, $3 = 1 if the head is the app's own
@@ -530,6 +603,70 @@ jobs:
               if [ "$pins" -gt 0 ]; then out+="pin ${z#* }"$'\n'; else out+="rest $z"$'\n'; fi
             done <<<"$frags"
             printf '%s' "$out"
+          }
+          # New values of the inventory pins: stdin = the lines of inventory_pins' input ("<status>\x1f<file>\x1f<patch
+          # base64>"), further = PIN_LINES entries "<file>=<key>". Output "<key> <40 hex>" per added line `<key>: <sha>`
+          # of a modified file of PIN_LINES with a key listed for that file. Used only after inventory_pins accepted them.
+          new_pins() {
+            local e status f p64 z re='^\+([A-Za-z_][A-Za-z0-9_]*):[[:space:]]+([0-9a-f]{40})[[:space:]]*$'
+            local -A keys=()
+            for e in "$@"; do keys["${e%%=*}"]+="${e#*=} "; done
+            while IFS=$'\x1f' read -r status f p64; do
+              { [ "$status" = modified ] && [ -n "$f" ] && [ -n "${keys[$f]:-}" ] && [ -n "$p64" ]; } || continue
+              while IFS= read -r z; do
+                if [[ "$z" =~ $re ]] && [[ " ${keys[$f]}" == *" ${BASH_REMATCH[1]} "* ]]; then
+                  echo "${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
+                fi
+              done < <(base64 -d <<<"$p64")
+            done
+            return 0
+          }
+          # Copies of a pin PR. stdin = "<status> <file>" of the files nothing else accepted, $1 = new pins ("<key> <sha>"
+          # lines of new_pins), further = PIN_COPIES entries. Output per file: "copy <status> <file> <key> <sha>
+          # <owner/repo> <path>" for a copy whose key has exactly one new value, "companion <status> <file> <key> <sha>"
+          # likewise for a companion file, else "rest <status> <file>". Only added or modified files.
+          copies_plan() {
+            local pins="$1" e st f k sha n line=""
+            local -A src=() comp=()
+            shift
+            for e in "$@"; do
+              if [[ "$e" =~ ^([^=]+)=([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+):([^@]+)@([A-Za-z_][A-Za-z0-9_]*)$ ]]; then
+                src["${BASH_REMATCH[1]}"]="${BASH_REMATCH[4]} ${BASH_REMATCH[2]} ${BASH_REMATCH[3]}"
+              elif [[ "$e" =~ ^([^=]+)=@([A-Za-z_][A-Za-z0-9_]*)$ ]]; then
+                comp["${BASH_REMATCH[1]}"]="${BASH_REMATCH[2]}"
+              fi
+            done
+            while read -r st f; do
+              [ -n "$f" ] || continue
+              k=""
+              if [ -n "${src[$f]:-}" ]; then k="${src[$f]%% *}"; elif [ -n "${comp[$f]:-}" ]; then k="${comp[$f]}"; fi
+              sha=""
+              if [ -n "$k" ]; then
+                sha="$(awk -v k="$k" '$1 == k { print $2 }' <<<"$pins" | sort -u)"
+                n="$(grep -c . <<<"$sha")" || n=0
+                [ "$n" = 1 ] || sha=""
+              fi
+              case "$st" in added|modified) ;; *) sha="" ;; esac
+              if [ -z "$sha" ]; then line="rest $st $f"
+              elif [ -n "${src[$f]:-}" ]; then line="copy $st $f $k $sha ${src[$f]#* }"
+              else line="companion $st $f $k $sha"; fi
+              echo "$line"
+            done
+            return 0
+          }
+          # Companion file of a copy (its provenance note): stdin = its patch, $1 = the new pin. Exit 0 only if every
+          # changed line is a `<Field>: <value>` line and an added one names the new pin. The content itself (commit =
+          # pin, checksum = copy) is checked by a required check of the calling repository.
+          companion_ok() {
+            local z seen=0 n=0 re='^[-+][A-Za-z][A-Za-z0-9 _.-]*:([[:space:]].*)?$'
+            [[ "$1" =~ ^[0-9a-f]{40}$ ]] || return 1
+            while IFS= read -r z; do
+              case "$z" in "@@"*|" "*|"\ No newline"*|"") continue ;; esac
+              [[ "$z" =~ $re ]] || return 1
+              n=$((n + 1))
+              if [ "${z:0:1}" = "+" ] && [[ "$z" == *"$1"* ]]; then seen=1; fi
+            done
+            [ "$n" -gt 0 ] && [ "$seen" = 1 ]
           }
           # Old and new tag per image of a pin PR: stdin = the patches of the compose files (pin lines checked by
           # only_pin_lines). Output "<old> <new>" per pair, sorted, no duplicates.
@@ -823,6 +960,7 @@ jobs:
             return 1
           }
           # <<< helpers
+          WORKFLOW_FILE="$(workflow_file "${WORKFLOW_REF:-}")"
           [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || { emit nothing "no valid head"; exit 0; }
           if ! WRONG="$(valid_inputs)"; then echo "wrong input of the wrapper: $WRONG" >&2; exit 1; fi
           # One comment per reason is enough; the workflow runs several times per PR.
@@ -938,6 +1076,42 @@ jobs:
             done < "$expected"
             result="$(attachments_ok "$expected" "$actual" <<<"$OTHERS")" || { echo "$result"; return 1; }
             echo "$srepo $stag: $result"
+          }
+          # Copies of a pin PR (PIN_COPIES): every copy is byte for byte its source file at the new pin (git blob SHA, read
+          # with the app's read token of the source), its companion passes companion_ok. Output: the files nothing accepted
+          # ("<status> <file>", exit 0), or the reason (exit 1).
+          check_copies() {
+            local pins plan kind st f k sha src path want have p64 ok=" " out=""
+            # shellcheck disable=SC2086  # PIN_LINES and PIN_COPIES are lists
+            pins="$(new_pins ${PIN_LINES} <<<"$RAW")"
+            # shellcheck disable=SC2086
+            plan="$(copies_plan "$pins" ${PIN_COPIES} <<<"$OTHERS")"
+            while read -r kind st f k sha src path; do
+              [ "$kind" = copy ] || continue
+              want="$(GH_TOKEN="${COPY_TOKEN:-$GH_TOKEN}" gh api "repos/$src/contents/$path?ref=$sha" -q .sha < /dev/null)" \
+                || { echo "$path of $src at ${sha:0:12} is not readable"; return 1; }
+              have="$(gh api "repos/$REPO/contents/$f?ref=$HEAD_SHA" -q .sha < /dev/null)" \
+                || { echo "$f is not readable at the head"; return 1; }
+              if ! [[ "$want" =~ ^[0-9a-f]{40}$ ]] || [ "$want" != "$have" ]; then
+                echo "$f is not $src:$path at the new pin ${sha:0:12}"; return 1
+              fi
+              echo "copy $f = $src:$path at ${sha:0:12}" >&2
+              ok+="$k "
+            done <<<"$plan"
+            while read -r kind st f k sha _; do
+              case "$kind" in
+                copy) ;;
+                companion)
+                  if [[ "$ok" != *" $k "* ]]; then out+="$st $f"$'\n'; continue; fi
+                  p64="$(awk -F'\x1f' -v f="$f" '$2 == f { print $3 }' <<<"$RAW")"
+                  if ! base64 -d <<<"$p64" | companion_ok "$sha"; then
+                    echo "$f (companion of a copy) changes more than <Field>: <value> lines or does not name the new pin ${sha:0:12}"
+                    return 1
+                  fi ;;
+                *) [ -z "$f" ] || out+="$st $f"$'\n' ;;
+              esac
+            done <<<"$plan"
+            printf '%s' "$out"
           }
           # Breaking release in a pin PR. Output "free" or the reason to hold. Whatever cannot be read is a reason (fail
           # safe); only a complete pass ends with "free". The log goes to stderr.
@@ -1144,6 +1318,11 @@ jobs:
                   INVENTORY="$(sed -n '/^pin /p' <<<"$INV" | wc -l)"
                 else
                   REASON="PIN_LINES: an entry is not <file>=<key> (${PIN_LINES})"
+                fi
+                # Copies (PIN_COPIES): only beside an accepted inventory pin, they leave OTHERS when they equal their
+                # source at the new pin.
+                if [ -z "$REASON" ] && [ -n "${PIN_COPIES:-}" ] && [ "$INVENTORY" -gt 0 ] && [ -n "$OTHERS" ]; then
+                  if REST="$(check_copies)"; then OTHERS="$REST"; else REASON="pin copies: $REST"; fi
                 fi
               fi
               # shellcheck disable=SC2086  # PIN_ATTACHMENTS is a list
@@ -1438,6 +1617,7 @@ jobs:
       # With the app the merge push starts the workflows of the default branch itself. Squash whenever `decide` chose
       # it, and as the fallback of a refused fast-forward (its error stands in the step above).
       - name: Merge (app)
+        id: squash
         if: >
           needs.decide.outputs.action == 'merge' && env.WITH_APP == 'true' &&
           (needs.decide.outputs.merge_way != 'ff' || steps.ff.outcome == 'failure')
@@ -1478,6 +1658,7 @@ jobs:
       # Without the app: merge exactly the checked head; the job `post-merge` then dispatches what a push to the default
       # branch would start (a push with the workflow token starts nothing by itself).
       - name: Merge (without app)
+        id: squash-plain
         if: needs.decide.outputs.action == 'merge' && env.WITH_APP != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -1486,6 +1667,28 @@ jobs:
           HEAD_SHA: ${{ needs.decide.outputs.sha }}
         run: |
           gh pr merge "$PR" --repo "$REPO" --squash --delete-branch --match-head-commit "$HEAD_SHA"
+
+      # A merge GitHub refused although `decide` saw the PR mergeable: mostly the base moved in between (another PR merged
+      # in the same minute; with branch protection that asks for an up-to-date branch the PR is BEHIND then, and the
+      # squash answers "N of N required status checks are expected"). Nothing else starts a run for this head any more
+      # — its workflows are done, and a push to the base starts none for a PR branch — so it lay until the six-hour run,
+      # which GitHub starts late or skips (TinySesam #667: refused 2026-12-13 08:08, the next scheduled run came 14 h
+      # later). One new check of exactly this head, at once: `decide` then sees BEHIND and brings the branch up, or
+      # whatever else holds it. A run that is itself such a check (workflow_dispatch) does not start another one, so
+      # a merge that stays refused cannot loop. The step stays red where the merge was red.
+      - name: Check the head again after a refused merge
+        if: >
+          failure() && needs.decide.outputs.action == 'merge' && github.event_name != 'workflow_dispatch' &&
+          needs.decide.outputs.workflow_file != '' &&
+          (steps.squash.outcome == 'failure' || steps.squash-plain.outcome == 'failure')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          FILE: ${{ needs.decide.outputs.workflow_file }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          HEAD_SHA: ${{ needs.decide.outputs.sha }}
+        run: |
+          gh workflow run "$FILE" --repo "$REPO" --ref "$DEFAULT_BRANCH" -f head_sha="$HEAD_SHA"
 
       # Release automation: after the merge dispatch release.yml — `vorbereiten` (Dependabot changed the image: patch
       # release as a PR) or `taggen` (the release PR is merged: set the tag, the tag run builds).

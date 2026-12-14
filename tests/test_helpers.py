@@ -42,7 +42,8 @@ class HelperBlockTest(HelperCase):
                      "semver_break", "pin_source", "added_lines", "changelog_break", "attachment_source",
                      "attachment_expected", "attachments_ok", "docs_path", "only_docs", "is_translation", "language_free",
                      "is_german", "merge_way", "without_date", "wait_left", "first_sighting", "bumps_workflows_repo",
-                     "pin_job", "job_verdict", "young_catchup"):
+                     "pin_job", "job_verdict", "young_catchup", "workflow_file", "new_pins", "copies_plan",
+                     "companion_ok"):
             r = self.bash(f"type -t {name}")
             self.assertEqual((r.returncode, r.stdout.strip()), (0, "function"), name)
 
@@ -203,6 +204,136 @@ class BumpsWorkflowsRepoTest(HelperCase):
         for names in ("", "\n", "/\n", "/x\n", self.REPO + "\n", "actions/checkout\n"):
             with self.subTest(names=names):
                 self.assertFalse(self.bumps(names, repo=""))
+
+
+class PinCopiesTest(HelperCase):
+    """`pin_copies`: a pin PR may carry a copy of a file of its source (a test counterpart the calling repository cannot
+    fetch itself) when the copy equals the source file at the new inventory pin; its companion (provenance note) only
+    beside it. Here the plain parts: input form, new pin values, the plan per file, the companion's lines."""
+
+    LINES = "inv/a.yml=alpha_pin inv/b.yml=beta_pin"
+    COPY = "tests/tool/core.py=O/tool:src/core.py@alpha_pin"
+    COMP = "tests/tool/ORIGIN=@alpha_pin"
+    NEW = "d0fa145c7810a0f45ffb0f4f9a7a9a0095d1b71e"
+    OLD = "6a3b8d46c95ab81b5b6b20e555f3162ce9fff7e2"
+
+    def valid(self, copies: str, lines: str | None = None, app_pr: str = "pin") -> subprocess.CompletedProcess:
+        env = {"REQUIRED_WORKFLOWS": "ci.yml", "DOCS_PR": None, "DOCS_LANGUAGE": None, "APP_PR": app_pr,
+               "PIN_LINES": self.LINES if lines is None else lines, "PIN_COPIES": copies}
+        with tempfile.TemporaryDirectory(prefix="vi-") as cwd:
+            return self.bash("valid_inputs", env=env, cwd=cwd)
+
+    def test_valid_inputs_pin_copies(self):
+        for copies in ("", self.COPY, f"{self.COPY} {self.COMP}", f"{self.COMP} {self.COPY}",
+                       f"{self.COPY} b/x.py=O/other:x.py@beta_pin b/HERKUNFT=@beta_pin"):
+            with self.subTest(copies):
+                r = self.valid(copies)
+                self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+        bad = {
+            "no key": ("tests/tool/core.py=O/tool:src/core.py", "pin_copies: tests/tool/core.py=O/tool:src/core.py"),
+            "no repo": ("tests/tool/core.py=src/core.py@alpha_pin", "pin_copies: tests/tool/core.py=src/core.py@alpha_pin"),
+            "key not in pin_lines": ("x.py=O/tool:x.py@gamma_pin", "pin_copies: gamma_pin is no key of pin_lines"),
+            "dot dot": ("../x.py=O/tool:x.py@alpha_pin", "pin_copies: ../x.py=O/tool:x.py@alpha_pin"),
+            "dot dot in the source": ("x.py=O/tool:a/../x.py@alpha_pin", "pin_copies: x.py=O/tool:a/../x.py@alpha_pin"),
+            "command": ("x.py=O/tool:$(id)@alpha_pin", "pin_copies: x.py=O/tool:$(id)@alpha_pin"),
+            "companion alone": (self.COMP, "pin_copies: the companion of alpha_pin has no copy of alpha_pin"),
+            "companion of another key": (f"{self.COPY} b/H=@beta_pin", "pin_copies: the companion of beta_pin has no copy of beta_pin"),
+            "file twice": (f"{self.COPY} tests/tool/core.py=@alpha_pin", "pin_copies: tests/tool/core.py twice"),
+            "copy is a pin_lines file": ("inv/a.yml=O/tool:x.yml@alpha_pin", "pin_copies: inv/a.yml is a file of pin_lines"),
+        }
+        for name, (copies, text) in bad.items():
+            with self.subTest(name):
+                r = self.valid(copies)
+                self.assertEqual((r.returncode, r.stdout.strip()), (1, text), r.stderr)
+        r = self.valid(self.COPY, app_pr="release")
+        self.assertEqual((r.returncode, r.stdout.strip()), (1, "pin_copies: only with app_pr pin"))
+        r = self.valid(self.COPY, lines="")
+        self.assertEqual((r.returncode, r.stdout.strip()), (1, "pin_copies: alpha_pin is no key of pin_lines"))
+
+    @staticmethod
+    def raw(status: str, f: str, patch: str) -> str:
+        return f"{status}\x1f{f}\x1f{__import__('base64').b64encode(patch.encode()).decode()}\n"
+
+    def test_new_pins(self):
+        patch_a = f"@@ -1,3 +1,3 @@\n # x\n-alpha_pin: {self.OLD}\n+alpha_pin: {self.NEW}\n other: 1\n"
+        stdin = (self.raw("modified", "inv/a.yml", patch_a)
+                 # a key of the other file, a fragment that looks like a pin line, an unlisted file, an added file
+                 + self.raw("modified", "inv/b.yml", f"@@\n-alpha_pin: {self.OLD}\n+alpha_pin: {'e' * 40}\n")
+                 + self.raw("added", "changelog.d/x.md", f"@@\n+alpha_pin: {'f' * 40}\n")
+                 + self.raw("modified", "inv/c.yml", f"@@\n+alpha_pin: {'c' * 40}\n")
+                 + self.raw("added", "inv/a.yml", f"@@\n+alpha_pin: {'9' * 40}\n"))
+        r = self.bash('new_pins "$@"', stdin, args=tuple(self.LINES.split()))
+        self.assertEqual((r.returncode, r.stdout), (0, f"alpha_pin {self.NEW}\n"), r.stderr)
+        r = self.bash('new_pins "$@"', "", args=tuple(self.LINES.split()))
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+
+    def plan(self, files: str, pins: str, copies: str | None = None) -> list[str]:
+        r = self.bash('copies_plan "$@"', files, args=(pins, *(copies or f"{self.COPY} {self.COMP}").split()))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.splitlines()
+
+    def test_copies_plan(self):
+        pins = f"alpha_pin {self.NEW}"
+        self.assertEqual(self.plan("modified tests/tool/core.py\nmodified tests/tool/ORIGIN\nmodified other.py\n", pins), [
+            f"copy modified tests/tool/core.py alpha_pin {self.NEW} O/tool src/core.py",
+            f"companion modified tests/tool/ORIGIN alpha_pin {self.NEW}",
+            "rest modified other.py"])
+        self.assertEqual(self.plan("added tests/tool/core.py\n", pins),
+                         [f"copy added tests/tool/core.py alpha_pin {self.NEW} O/tool src/core.py"])
+        # removed or renamed, no new value of its key, the key twice with two values: no statement, the file stays.
+        for files, p in (("removed tests/tool/core.py\n", pins), ("renamed tests/tool/core.py\n", pins),
+                         ("modified tests/tool/core.py\n", f"beta_pin {self.NEW}"),
+                         ("modified tests/tool/core.py\n", ""),
+                         ("modified tests/tool/core.py\n", f"{pins}\nalpha_pin {'e' * 40}")):
+            with self.subTest(files=files, pins=p):
+                self.assertEqual(self.plan(files, p), [f"rest {files.split()[0]} tests/tool/core.py"])
+        # The same value twice is one value.
+        self.assertEqual(self.plan("modified tests/tool/core.py\n", f"{pins}\n{pins}"),
+                         [f"copy modified tests/tool/core.py alpha_pin {self.NEW} O/tool src/core.py"])
+        # A look-alike path is no copy.
+        self.assertEqual(self.plan("modified tests/tool/core.pyc\nmodified Tests/tool/core.py\n", pins),
+                         ["rest modified tests/tool/core.pyc", "rest modified Tests/tool/core.py"])
+        self.assertEqual(self.plan("", pins), [])
+
+    def test_companion_ok(self):
+        good = ("@@ -1,9 +1,9 @@\n core.py — a copy of the tool.\n \n"
+                f"-Commit:  {self.OLD}\n+Commit:  {self.NEW}\n Datei:   src/core.py\n"
+                f"-sha256:  {'1' * 64}\n+sha256:  {'2' * 64}\n"
+                "-Bezogen: 2026-12-08 durch scripts/vendor.sh\n+Bezogen: 2026-12-09 durch Tool scripts/fc_pin.py (Pin-PR)\n"
+                " \n Never rolled out.\n")
+        r = self.bash('companion_ok "$1"', good, args=(self.NEW,))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        bad = {
+            "does not name the new pin": good.replace(f"+Commit:  {self.NEW}", f"+Commit:  {'e' * 40}"),
+            "the pin only in a removed line": f"@@\n-Commit: {self.NEW}\n+Commit: {'e' * 40}\n",
+            "a free line": good + "+import os\n",
+            "a free removed line": good + "-Never rolled out.\n",
+            "an empty added line": good + "+\n",
+            "no field name": good + "+: x\n",
+            "only context": " Commit: x\n",
+        }
+        for name, patch in bad.items():
+            with self.subTest(name):
+                self.assertEqual(self.bash('companion_ok "$1"', patch, args=(self.NEW,)).returncode, 1)
+        self.assertEqual(self.bash('companion_ok "$1"', good, args=("main",)).returncode, 1)
+        self.assertEqual(self.bash('companion_ok "$1"', good, args=("",)).returncode, 1)
+
+
+class WorkflowFileTest(HelperCase):
+    """`workflow_file`: the caller's workflow file from github.workflow_ref, the one `act` starts again after a refused
+    merge. Only a plain file name; anything else is empty."""
+
+    def test_workflow_file(self):
+        for ref, want in (("O/repo/.github/workflows/dependabot-auto-merge.yml@refs/heads/main", "dependabot-auto-merge.yml"),
+                          ("O/repo/.github/workflows/am.yaml@refs/pull/7/merge", "am.yaml"),
+                          ("O/repo/.github/workflows/a_b-c.1.yml@0123", "a_b-c.1.yml"),
+                          ("", ""), ("O/repo/.github/workflows/x.sh@refs/heads/main", ""),
+                          ("O/repo/.github/workflows/x y.yml@refs/heads/main", ""),
+                          ("O/repo/.github/workflows/$(id).yml@refs/heads/main", ""),
+                          ("O/repo/.github/workflows/@refs/heads/main", "")):
+            with self.subTest(ref):
+                r = self.bash('workflow_file "$1"', args=(ref,))
+                self.assertEqual((r.returncode, r.stdout), (0, want + "\n" if want else ""), r.stderr)
 
 
 class RedActionTest(HelperCase):
