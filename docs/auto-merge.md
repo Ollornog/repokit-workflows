@@ -82,6 +82,13 @@ very commit the PR CI checked); otherwise squash. The head branch is deleted onl
 and only while it still points at the merged head and no open PR uses it as head: a pin bot may push a new head to the
 same name and open a new PR in the minutes between the merge and the deletion, and that branch stays.
 
+A green Dependabot head that is behind the base is not squashed with the app: without branch protection that asks for
+an up-to-date branch GitHub shows it as mergeable, and the squash would put a tree on the base that no PR run checked,
+so the push run of the default branch repeats the whole CI. The app brings it up first (merge commit of the base), the
+PR CI checks the tree that merges, and the squash of that head carries exactly the checked tree; the kit's
+`scripts/_pr_run.sh` takes its PR run over on the default branch. When the head is already the app's catch-up of the last
+three hours, the next one waits for the six-hourly run (the same rule as for a red head).
+
 ## Weekly rebuild
 
 With a second schedule in the wrapper, `rebuild-check` runs the calling repository's

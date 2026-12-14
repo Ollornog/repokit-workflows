@@ -9,6 +9,12 @@ secrets or permissions a caller has to pass.
 
 ### Fixed
 
+- `auto-merge.yml`: a green Dependabot head behind the base is brought up (with the app) instead of squashed. Without
+  branch protection that asks for an up-to-date branch GitHub shows it as CLEAN, and the squash put a tree on the base
+  that no PR run had checked, so every such bot merge ran the whole CI on the default branch (25-90 min) and held up
+  other merges. After the catch-up the PR CI checks the tree that merges; its squash is taken over by the kit's
+  `scripts/_pr_run.sh`. The app's own catch-up of the last three hours waits for the six-hourly run (like a red head).
+  Other PR kinds, no app or an unreadable compare: squash as before.
 - `auto-merge.yml`: after a fast-forward merge the head branch is deleted only while it still points at the merged
   head (`delete-branch` reads the exact ref right before the DELETE) and no open PR uses it as head (`confirm-merged`).
   A pin bot had pushed a new head to the same branch name and opened a new PR two minutes after the merge; the
