@@ -7,6 +7,26 @@ secrets or permissions a caller has to pass.
 
 ## [Unreleased]
 
+### Changed
+
+- `auto-merge.yml`: a Dependabot bump of this workflow repository with a minor or patch step merges like any green
+  bump (decision of 2026-12-14). Until now every such bump was only commented and merged by hand, so that a compromised
+  release could not spread through the auto-merge; each release then meant one hand merge per calling repository. The
+  step must be clear from both sides: Dependabot's update type of every entry of this repository is minor or patch,
+  the diff raises every pin to one commit and one higher version in the same major (0.x never), and that commit is the
+  commit of the version's tag here (read with the caller's token). A major step and anything unclear stay accompanied,
+  with the reason in the comment. The workflows of this repository are skipped in the check that an updated action runs
+  in a required workflow (a reusable workflow is a job, never a step on the PR). No new input, secret or permission. A
+  caller takes the rule with its first bump to this version, which is still accompanied.
+
+### Fixed
+
+- `scripts/check.sh`: actionlint hung until the job's timeout once the `check` step of `auto-merge.yml` grew past
+  64 KiB (it writes a run script into shellcheck's stdin before it starts the process, rhysd/actionlint#763; the step
+  was 65 285 bytes before this change). `auto-merge.yml` is now linted without actionlint's shellcheck
+  (`tests/test_decide.py` already runs shellcheck over every run block of it); every other workflow keeps it, and a new
+  test holds their run blocks below 60 KiB.
+
 ## [1.4.0] - 2026-12-14
 
 ### Added

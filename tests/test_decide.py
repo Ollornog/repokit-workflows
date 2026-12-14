@@ -288,6 +288,121 @@ class BumpOfTheSharedWorkflowsTest(CheckCase):
         self.assertAction(out, "merge")
 
 
+OLD_PIN = "1" * 40
+NEW_PIN = "2" * 40
+WF_REPO = "Ollornog/repokit-workflows"
+
+
+def pin_patch(old: str = "v1.4.0", new: str = "v1.5.0", old_sha: str = OLD_PIN, new_sha: str = NEW_PIN,
+              files=("auto-merge.yml", "repeat-gate.yml")) -> str:
+    """A Dependabot diff of the shared-workflow pins, the exact form it writes (`@<sha>  # vX.Y.Z`)."""
+    out = "@@ -40,7 +40,7 @@ jobs:\n       pull-requests: write\n"
+    for f in files:
+        out += (f"-    uses: {WF_REPO}/.github/workflows/{f}@{old_sha}  # {old}\n"
+                f"+    uses: {WF_REPO}/.github/workflows/{f}@{new_sha}  # {new}\n")
+    return out + "     with:\n"
+
+
+class MinorBumpOfTheSharedWorkflowsTest(CheckCase):
+    """PO 2026-12-14: a minor or patch step of the shared workflows merges like any green bump; a major step and
+    anything unclear (no update type, no version comment, a commit that is not the tag) stay accompanied."""
+
+    ENV = {"WORKFLOWS_REPO": WF_REPO, "AUTO_ECOSYSTEMS": "github_actions pip"}
+    GA_YQ = {"updates": [{"package-ecosystem": "github-actions", "directory": "/"}]}
+    GA_DBY = "version: 2\nupdates:\n  - package-ecosystem: github-actions\n    directory: /\n"
+    NAMES = (BUMP_NAME, f"{WF_REPO}/.github/workflows/repeat-gate.yml")
+
+    def bump(self, update_type="version-update:semver-minor", patch=None, tag="v1.5.0", tag_sha=NEW_PIN,
+             names=NAMES, commits=None, files=None, env=None):
+        fixtures = {f"repos/{REPO}/contents/.github/workflows/ci.yml?ref={HEAD}": {"content": b64("x: 1\n")},
+                    f"repos/{REPO}/contents/.github/workflows/release.yml?ref={HEAD}": {"content": b64("x: 1\n")}}
+        if tag is not None:
+            fixtures[f"repos/{WF_REPO}/commits/refs/tags/{tag}"] = {"sha": tag_sha}
+        if files is None:
+            files = [{"status": "modified", "filename": ".github/workflows/dependabot-auto-merge.yml",
+                      "patch": pin_patch() if patch is None else patch}]
+        return run_check(author="dependabot[bot]", branch="dependabot/github_actions/repokit-workflows-abc",
+                         commits=commits if commits is not None else dependabot_commit(*names, update_type=update_type),
+                         files=files, env={**self.ENV, **(env or {})}, yq=self.GA_YQ, dby=self.GA_DBY,
+                         fixtures=fixtures)
+
+    def assertAccompanied(self, out: dict, why: str):
+        self.assertAction(out, "comment")
+        self.assertIn(f"bump of the shared workflows ({WF_REPO}): accompanied (", out["reason"])
+        self.assertIn(why, out["reason"])
+
+    def test_a_minor_step_merges(self):
+        out = self.bump()
+        self.assertAction(out, "merge")
+        self.assertIn(f"bump of the shared workflows ({WF_REPO}): v1.4.0 → v1.5.0 (tag = {NEW_PIN}), minor or patch",
+                      out["log"])
+        self.assertIn(f'action "{BUMP_NAME}": the shared workflows, a minor or patch step', out["log"])
+        self.assertIn(f"repos/{WF_REPO}/commits/refs/tags/v1.5.0", out["calls"])
+
+    def test_a_patch_step_merges(self):
+        out = self.bump(update_type="version-update:semver-patch", patch=pin_patch(new="v1.4.1"), tag="v1.4.1")
+        self.assertAction(out, "merge")
+        self.assertIn("v1.4.0 → v1.4.1", out["log"])
+        # Several old versions (one wrapper lagged behind) raised to one new minor: still a minor step.
+        patch = pin_patch(files=("auto-merge.yml",)) + pin_patch(old="v1.2.0", files=("repeat-gate.yml",))
+        out = self.bump(patch=patch)
+        self.assertAction(out, "merge")
+        self.assertIn("v1.2.0 v1.4.0 → v1.5.0", out["log"])
+
+    def test_a_major_step_is_accompanied(self):
+        out = self.bump(update_type="version-update:semver-major", patch=pin_patch(new="v2.0.0"), tag="v2.0.0")
+        self.assertAccompanied(out, "update type version-update:semver-major")
+        # Dependabot's metadata can be stale (it kept "1.2.0" after a recreate to 1.4.0): the diff decides too.
+        out = self.bump(update_type="version-update:semver-minor", patch=pin_patch(new="v2.0.0"), tag="v2.0.0")
+        self.assertAccompanied(out, "major step v1.4.0 → v2.0.0")
+        # One major entry among minor ones holds the whole PR.
+        commits = dependabot_commit(BUMP_NAME, update_type="version-update:semver-minor")
+        commits += dependabot_commit(f"{WF_REPO}/.github/workflows/repeat-gate.yml",
+                                     update_type="version-update:semver-major")
+        self.assertAccompanied(self.bump(commits=commits), "update type version-update:semver-major")
+
+    def test_an_unclear_version_is_accompanied(self):
+        # No update type in Dependabot's metadata.
+        commits = [{"author": {"login": "dependabot[bot]"}, "commit": {"message": f"Bump x\n\n---\nupdated-dependencies:\n"
+                    f"- dependency-name: {BUMP_NAME}\n  dependency-version: 1.5.0\n...\n"}}]
+        self.assertAccompanied(self.bump(commits=commits), "update type unknown")
+        # A pin without version comment.
+        patch = pin_patch().replace("  # v1.5.0", "")
+        self.assertAccompanied(self.bump(patch=patch), "pin line without commit and version")
+        # A commit without that tag (the API answers 422), and a tag that points elsewhere.
+        self.assertAccompanied(self.bump(tag=None), f"the new pin {NEW_PIN} is not the commit of the tag v1.5.0")
+        self.assertAccompanied(self.bump(tag_sha="3" * 40), f"the new pin {NEW_PIN} is not the commit of the tag v1.5.0")
+        # Not readable from the diff at all (no pin lines, a file without patch).
+        self.assertAccompanied(self.bump(patch="@@ -1 +1 @@\n-a\n+b\n"), "no new pin in the diff")
+        files = [{"status": "modified", "filename": ".github/workflows/dependabot-auto-merge.yml"}]
+        self.assertAccompanied(self.bump(files=files), "no patch: .github/workflows/dependabot-auto-merge.yml")
+
+    def test_no_step_up_or_a_split_is_accompanied(self):
+        self.assertAccompanied(self.bump(patch=pin_patch(old="v1.5.0")), "no step up (v1.5.0 → v1.5.0)")
+        self.assertAccompanied(self.bump(patch=pin_patch(old="v1.6.0")), "no step up (v1.6.0 → v1.5.0)")
+        split = pin_patch(files=("auto-merge.yml",)) + pin_patch(new="v1.4.1", new_sha="4" * 40, files=("repeat-gate.yml",))
+        self.assertAccompanied(self.bump(patch=split), "the new pins differ")
+        zero = pin_patch(old="v0.4.0", new="v0.5.0")
+        self.assertAccompanied(self.bump(patch=zero, tag="v0.5.0"), "v0.5.0 is a 0.x version")
+
+    def test_other_actions_in_the_same_pr_follow_their_own_rule(self):
+        names = (*self.NAMES, "actions/checkout")
+        out = self.bump(names=names)
+        self.assertAction(out, "comment", 'action "actions/checkout" runs in no required workflow on the PR')
+        out = self.bump(names=names, env={"POST_MERGE_VERIFIED": "actions/checkout"})
+        self.assertAction(out, "merge")
+
+    def test_the_minor_rule_does_not_lift_the_other_checks(self):
+        # Ecosystem not verified by a required check: held as for any bump.
+        out = self.bump(env={"AUTO_ECOSYSTEMS": "pip"})
+        self.assertAction(out, "comment", 'no required check verifies "github_actions"')
+        # A foreign commit on the branch: held as for any bump.
+        commits = dependabot_commit(*self.NAMES, update_type="version-update:semver-minor")
+        commits.append({"author": {"login": "octo"}, "commit": {"message": "sneak"}})
+        out = self.bump(commits=commits)
+        self.assertAction(out, "comment", "commits that do not come from Dependabot")
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # Dependabot PRs
 # ---------------------------------------------------------------------------------------------------------------

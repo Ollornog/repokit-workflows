@@ -42,7 +42,7 @@ class HelperBlockTest(HelperCase):
                      "semver_break", "pin_source", "added_lines", "changelog_break", "attachment_source",
                      "attachment_expected", "attachments_ok", "docs_path", "only_docs", "is_translation", "language_free",
                      "is_german", "merge_way", "without_date", "wait_left", "first_sighting", "bumps_workflows_repo",
-                     "pin_job", "job_verdict", "young_catchup", "workflow_file", "new_pins", "copies_plan",
+                     "workflows_update_types", "workflows_pin_step", "pin_job", "job_verdict", "young_catchup", "workflow_file", "new_pins", "copies_plan",
                      "companion_ok"):
             r = self.bash(f"type -t {name}")
             self.assertEqual((r.returncode, r.stdout.strip()), (0, "function"), name)
@@ -204,6 +204,125 @@ class BumpsWorkflowsRepoTest(HelperCase):
         for names in ("", "\n", "/\n", "/x\n", self.REPO + "\n", "actions/checkout\n"):
             with self.subTest(names=names):
                 self.assertFalse(self.bumps(names, repo=""))
+
+
+class WorkflowsUpdateTypesTest(HelperCase):
+    """`workflows_update_types`: stdin = the commit messages, $1 = the repository of the shared workflows. One line per
+    entry of that repository: its update type, or `unknown`."""
+
+    REPO = "Ollornog/repokit-workflows"
+
+    def types(self, messages: str, repo: str = REPO) -> list[str]:
+        r = self.bash('workflows_update_types "$1"', messages, args=(repo,))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.split()
+
+    @staticmethod
+    def entry(name: str, update_type: str | None = "version-update:semver-minor") -> str:
+        out = f"- dependency-name: {name}\n  dependency-version: 1.5.0\n  dependency-type: direct:production\n"
+        if update_type is not None:
+            out += f"  update-type: {update_type}\n"
+        return out + "  dependency-group: repokit-workflows\n"
+
+    def message(self, *entries: str) -> str:
+        return "ci: bump\n\nUpdates x\n\n---\nupdated-dependencies:\n" + "".join(entries) + "...\n\nSigned-off-by: x\n"
+
+    def test_one_type_per_entry_of_the_repository(self):
+        msg = self.message(self.entry(self.REPO + "/.github/workflows/auto-merge.yml"),
+                           self.entry("actions/checkout", "version-update:semver-major"),
+                           self.entry(self.REPO + "/.github/workflows/repeat-gate.yml", "version-update:semver-patch"))
+        self.assertEqual(self.types(msg), ["version-update:semver-minor", "version-update:semver-patch"])
+
+    def test_an_entry_without_type_is_unknown(self):
+        self.assertEqual(self.types(self.message(self.entry(self.REPO, None))), ["unknown"])
+        # The last entry of a message without the closing `...` counts as well.
+        self.assertEqual(self.types("---\nupdated-dependencies:\n- dependency-name: " + self.REPO + "\n"), ["unknown"])
+        # A type of the next entry or of another message is not borrowed.
+        msg = self.message(self.entry(self.REPO, None), self.entry("actions/checkout")) + "\n" + self.message(
+            self.entry("requests", "version-update:semver-patch"))
+        self.assertEqual(self.types(msg), ["unknown"])
+
+    def test_name_without_case_and_only_below_the_repository(self):
+        self.assertEqual(self.types(self.message(self.entry("ollornog/REPOKIT-workflows/x.yml"))),
+                         ["version-update:semver-minor"])
+        for name in (self.REPO + "-other/x.yml", "x" + self.REPO, "repokit-workflows"):
+            with self.subTest(name=name):
+                self.assertEqual(self.types(self.message(self.entry(name))), [])
+
+    def test_nothing_without_repository_or_entries(self):
+        self.assertEqual(self.types(self.message(self.entry(self.REPO)), repo=""), [])
+        self.assertEqual(self.types("Bump x\n\nno metadata\n"), [])
+        self.assertEqual(self.types(""), [])
+
+
+class WorkflowsPinStepTest(HelperCase):
+    """`workflows_pin_step`: stdin = the patches of the PR, $1 = the repository of the shared workflows. Exit 0 with
+    `<new sha> v<new> v<old>...` for a minor or patch step to one tagged-looking pin, else exit 1 with the reason."""
+
+    REPO = "Ollornog/repokit-workflows"
+    OLD = "1" * 40
+    NEW = "2" * 40
+
+    def line(self, sign: str, version: str | None, sha: str | None = None, path: str = "auto-merge.yml") -> str:
+        sha = sha or (self.NEW if sign == "+" else self.OLD)
+        tail = f"  # {version}" if version is not None else ""
+        return f"{sign}    uses: {self.REPO}/.github/workflows/{path}@{sha}{tail}\n"
+
+    def step(self, patch: str, repo: str = REPO) -> tuple[int, str]:
+        r = self.bash('workflows_pin_step "$1"', patch, args=(repo,))
+        self.assertIn(r.returncode, (0, 1), r.stderr)
+        return r.returncode, r.stdout.strip()
+
+    def test_minor_and_patch(self):
+        self.assertEqual(self.step(self.line("-", "v1.4.0") + self.line("+", "v1.5.0")), (0, f"{self.NEW} v1.5.0 v1.4.0"))
+        self.assertEqual(self.step(self.line("-", "v1.4.0") + self.line("+", "v1.4.1")), (0, f"{self.NEW} v1.4.1 v1.4.0"))
+        # Context lines and other pins do not count; leading zeros are numbers.
+        patch = ("@@ -1,3 +1,3 @@\n     with:\n" + self.line(" ", "v9.0.0") + "-    uses: actions/checkout@x  # v4\n"
+                 + self.line("-", "v1.04.0") + self.line("+", "v1.10.0"))
+        self.assertEqual(self.step(patch), (0, f"{self.NEW} v1.10.0 v1.4.0"))
+
+    def test_several_old_versions_to_one_new(self):
+        patch = (self.line("-", "v1.4.0") + self.line("+", "v1.5.0") + self.line("-", "v1.2.0", path="r.yml")
+                 + self.line("+", "v1.5.0", path="r.yml"))
+        self.assertEqual(self.step(patch), (0, f"{self.NEW} v1.5.0 v1.2.0 v1.4.0"))
+
+    def test_major_down_equal_and_zero_stay(self):
+        self.assertEqual(self.step(self.line("-", "v1.4.0") + self.line("+", "v2.0.0")), (1, "major step v1.4.0 → v2.0.0"))
+        self.assertEqual(self.step(self.line("-", "v2.0.0") + self.line("+", "v1.9.9")), (1, "major step v2.0.0 → v1.9.9"))
+        self.assertEqual(self.step(self.line("-", "v1.5.0") + self.line("+", "v1.4.9")), (1, "no step up (v1.5.0 → v1.4.9)"))
+        self.assertEqual(self.step(self.line("-", "v1.4.1") + self.line("+", "v1.4.0")), (1, "no step up (v1.4.1 → v1.4.0)"))
+        self.assertEqual(self.step(self.line("-", "v1.4.0") + self.line("+", "v1.4.0")), (1, "no step up (v1.4.0 → v1.4.0)"))
+        self.assertEqual(self.step(self.line("-", "v0.4.0") + self.line("+", "v0.4.1")),
+                         (1, "v0.4.1 is a 0.x version (any step may break)"))
+
+    def test_unclear_lines_stay(self):
+        code, why = self.step(self.line("-", "v1.4.0") + self.line("+", None))
+        self.assertEqual(code, 1)
+        self.assertIn("pin line without commit and version", why)
+        for bad in ("1.5.0", "v1.5", "v1.5.0-rc1", "v1.5.0 extra"):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.step(self.line("-", "v1.4.0") + self.line("+", bad))[0], 1)
+        # A branch or a short SHA is no pin.
+        patch = self.line("-", "v1.4.0") + f"+    uses: {self.REPO}/.github/workflows/a.yml@main  # v1.5.0\n"
+        self.assertEqual(self.step(patch)[0], 1)
+        patch = self.line("-", "v1.4.0") + f"+    uses: {self.REPO}/.github/workflows/a.yml@{'2' * 39}  # v1.5.0\n"
+        self.assertEqual(self.step(patch)[0], 1)
+        # A line naming the repository in another case is read too (and must be a pin).
+        patch = self.line("-", "v1.4.0") + "+  # see ollornog/REPOKIT-WORKFLOWS/docs\n" + self.line("+", "v1.5.0")
+        self.assertEqual(self.step(patch)[0], 1)
+
+    def test_new_pins_must_agree(self):
+        patch = self.line("-", "v1.4.0") + self.line("+", "v1.5.0") + self.line("+", "v1.5.1", path="r.yml")
+        self.assertEqual(self.step(patch), (1, f"the new pins differ ({self.NEW} v1.5.0, {self.NEW} v1.5.1)"))
+        patch = self.line("-", "v1.4.0") + self.line("+", "v1.5.0") + self.line("+", "v1.5.0", sha="3" * 40, path="r.yml")
+        self.assertEqual(self.step(patch)[0], 1)
+
+    def test_one_side_missing(self):
+        self.assertEqual(self.step(self.line("-", "v1.4.0")), (1, "no new pin in the diff"))
+        self.assertEqual(self.step(self.line("+", "v1.5.0")), (1, "no old pin in the diff"))
+        self.assertEqual(self.step(""), (1, "no new pin in the diff"))
+        self.assertEqual(self.step(self.line("-", "v1.4.0") + self.line("+", "v1.5.0"), repo=""),
+                         (1, "no workflow repository"))
 
 
 class PinCopiesTest(HelperCase):

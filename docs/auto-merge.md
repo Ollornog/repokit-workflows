@@ -27,6 +27,11 @@ A PR merges once every required workflow ran green for exactly its head and GitH
 - **Dependabot:** all commits from Dependabot (or the app's catch-up merge commit), an ecosystem that a required check
   verifies (`auto_ecosystems`), and for GitHub Actions every updated action runs in a required workflow on the PR (or
   is listed in `post_merge_verified`, or is an action pin listed in `action_pin_jobs`). Majors merge too.
+- **Bump of this workflow repository** (since 1.5.0): a minor or patch step merges like any green Dependabot bump. It
+  needs all of: Dependabot's update type of every entry of this repository is `semver-minor` or `semver-patch`; the diff
+  raises every pin (`@<40 hex>  # vX.Y.Z`) to one commit and one higher version in the same major (at least 1); and that
+  commit is the commit of the tag `vX.Y.Z` here. The release's own CI verified the workflows; they run in no workflow
+  on the PR, so the action check skips them. Other actions in the same PR follow their own rule.
 - **Action pins without `action.yml`:** a repository may pin another repository as an action only to let Dependabot
   raise it (a trigger, never run), while a required job reads the pin and runs what it names. `action_pin_jobs` lists
   such pins as `<owner/repo>=<workflow>:<job>`; the workflow must be one of `required_workflows`. A bump of exactly
@@ -61,7 +66,9 @@ The workflow comments once per reason and leaves the PR:
 - an orphaned Dependabot PR (Dependabot said so, or no entry of `dependabot.yml` creates the branch);
 - a Dependabot PR whose head branch is gone (it can never merge; one comment, closing it would make Dependabot skip
   that version);
-- a bump of this workflow repository itself;
+- a bump of this workflow repository itself with a major step, or with a step that is not clear (no update type, a pin
+  without version comment, a commit that is not the tag of its version, a 0.x version, pins that disagree): a
+  compromised or breaking release must not spread through the workflow it changes;
 - a draft (a hold by a human).
 
 ## PRs without a head branch

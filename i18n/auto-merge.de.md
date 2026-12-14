@@ -30,6 +30,12 @@ und:
   Pflicht-Check abnimmt (`auto_ecosystems`), und bei GitHub Actions läuft jede gehobene Action in einem
   Pflicht-Workflow auf dem PR (oder steht in `post_merge_verified`, oder ist ein Action-Pin aus `action_pin_jobs`).
   Auch Majors mergen.
+- **Bump dieses Workflow-Repos** (seit 1.5.0): Ein Minor- oder Patch-Sprung mergt wie jeder grüne Dependabot-Bump.
+  Dazu muss alles gelten: Dependabots Update-Typ jedes Eintrags dieses Repos ist `semver-minor` oder `semver-patch`;
+  der Diff hebt jeden Pin (`@<40 hex>  # vX.Y.Z`) auf einen Commit und eine höhere Version im selben Major (mindestens
+  1); und dieser Commit ist der Commit des Tags `vX.Y.Z` hier. Die eigene CI des Release hat die Workflows abgenommen;
+  sie laufen in keinem Workflow auf dem PR, daher überspringt die Action-Prüfung sie. Andere Actions im selben PR
+  folgen ihrer eigenen Regel.
 - **Action-Pins ohne `action.yml`:** Ein Repository kann ein anderes Repository als Action pinnen, nur damit Dependabot
   es hebt (ein Auslöser, nie ausgeführt), während ein Pflicht-Job den Pin liest und das Genannte ausführt.
   `action_pin_jobs` nennt solche Pins als `<owner/repo>=<workflow>:<job>`; der Workflow muss in `required_workflows`
@@ -66,7 +72,9 @@ Der Workflow kommentiert einmal je Grund und lässt den PR liegen:
 - ein verwaister Dependabot-PR (Dependabot sagt es selbst, oder kein Eintrag der `dependabot.yml` erzeugt den Zweig);
 - ein Dependabot-PR, dessen Kopf-Zweig fehlt (er kann nie mergen; ein Kommentar, ein Schließen ließe Dependabot diese
   Version überspringen);
-- ein Bump dieses Workflow-Repos selbst;
+- ein Bump dieses Workflow-Repos selbst mit Major-Sprung oder mit unklarem Sprung (kein Update-Typ, ein Pin ohne
+  Versionskommentar, ein Commit, der nicht der Tag seiner Version ist, eine 0.x-Version, uneinige Pins): Ein
+  kompromittiertes oder brechendes Release soll sich nicht über den Workflow verbreiten, den es ändert;
 - ein Entwurf (ein Halt durch einen Menschen).
 
 ## PRs ohne Kopf-Zweig

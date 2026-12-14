@@ -99,8 +99,11 @@ jobs:
   silently; GitHub follows no redirect for renamed repositories either.
 - Dependabot (`github-actions`) raises the SHA and the comment in every wrapper of a repository in one PR. Exclude this
   repository from the cooldown (`cooldown: exclude: ["Ollornog/*"]`), otherwise the first three days bring no PR.
-- `auto-merge.yml` never merges a Dependabot PR that bumps its own repository: it comments, and a human merges once the
-  checks are green. A compromised release cannot spread itself through the auto-merge.
+- `auto-merge.yml` merges a Dependabot PR that bumps its own repository only for a minor or patch step to a tagged
+  release (decision of 2026-12-14, details in [docs/auto-merge.md](docs/auto-merge.md#what-merges-by-itself)). A major
+  step or an unclear one gets a comment, and a human merges once the checks are green: a compromised or breaking
+  release cannot spread itself through the auto-merge. A caller takes the new rule with its first bump to 1.5.0, which
+  is still accompanied.
 
 ## Security
 
