@@ -164,5 +164,28 @@ class CallerContractTest(unittest.TestCase):
             self.assertTrue(cmds and all(c.startswith("gh workflow run ") for c in cmds), (job, cmds))
 
 
+class ActionlintLimitTest(unittest.TestCase):
+    """actionlint writes a run script into shellcheck's stdin before it starts the process (rhysd/actionlint#763): a
+    script larger than the pipe buffer (64 KiB on Linux) hangs it until the job's timeout. scripts/check.sh lints
+    auto-merge.yml without actionlint's shellcheck (tests/test_decide.py shellchecks every run block of it); every other
+    run block must stay below the limit, so that the hang is a red test with a reason instead of a cancelled job."""
+
+    LIMIT = 60 * 1024
+    CHECK = (ROOT / "scripts" / "check.sh").read_text(encoding="utf-8")
+
+    def test_run_blocks_of_the_other_workflows_stay_below_the_limit(self):
+        files = sorted(f.name for f in WF.glob("*.yml") if f.name != "auto-merge.yml")
+        self.assertIn("repeat-gate.yml", files)
+        for name in files:
+            for block in run_blocks(text(name)):
+                self.assertLess(len(block.encode()), self.LIMIT, f"{name}: run block of {len(block.encode())} bytes")
+
+    def test_check_lints_auto_merge_only_without_shellcheck(self):
+        self.assertIn('[ "$f" = .github/workflows/auto-merge.yml ] || others+=("$f")', self.CHECK)
+        self.assertIn('"$image" "${others[@]}"', self.CHECK)
+        self.assertIn('"$image" -shellcheck= .github/workflows/auto-merge.yml', self.CHECK)
+        self.assertEqual(self.CHECK.count("-shellcheck="), 1, "only auto-merge.yml runs without actionlint's shellcheck")
+
+
 if __name__ == "__main__":
     unittest.main()

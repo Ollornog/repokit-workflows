@@ -21,9 +21,18 @@ done
 python3 tests/run_all.py
 
 # actionlint from the pinned image (tools/actionlint.Dockerfile); it runs shellcheck on every run block.
+# Except auto-merge.yml: actionlint writes a run script into shellcheck's stdin BEFORE it starts the process
+# (rhysd/actionlint#763), so a script larger than the pipe buffer (64 KiB on Linux) hangs it forever. The `check` step
+# of auto-merge.yml is larger; its file is linted without shellcheck, and tests/test_decide.py runs shellcheck over
+# every run block of it. tests/test_workflows.py keeps every other run block below the limit.
 image="repokit-workflows-actionlint:local"
 docker build --quiet -t "$image" -f tools/actionlint.Dockerfile tools >/dev/null
-docker run --rm --network none -v "$PWD:/repo:ro" -w /repo "$image"
+others=()
+for f in .github/workflows/*.yml; do
+  [ "$f" = .github/workflows/auto-merge.yml ] || others+=("$f")
+done
+docker run --rm --network none -v "$PWD:/repo:ro" -w /repo "$image" "${others[@]}"
+docker run --rm --network none -v "$PWD:/repo:ro" -w /repo "$image" -shellcheck= .github/workflows/auto-merge.yml
 echo "✓ actionlint"
 
 # The grype pin of the weekly rebuild check must resolve: Dependabot raises it, and this run verifies the raise.

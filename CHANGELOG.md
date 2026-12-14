@@ -19,6 +19,14 @@ secrets or permissions a caller has to pass.
   in a required workflow (a reusable workflow is a job, never a step on the PR). No new input, secret or permission. A
   caller takes the rule with its first bump to this version, which is still accompanied.
 
+### Fixed
+
+- `scripts/check.sh`: actionlint hung until the job's timeout once the `check` step of `auto-merge.yml` grew past
+  64 KiB (it writes a run script into shellcheck's stdin before it starts the process, rhysd/actionlint#763; the step
+  was 65 285 bytes before this change). `auto-merge.yml` is now linted without actionlint's shellcheck
+  (`tests/test_decide.py` already runs shellcheck over every run block of it); every other workflow keeps it, and a new
+  test holds their run blocks below 60 KiB.
+
 ## [1.4.0] - 2026-12-14
 
 ### Added
