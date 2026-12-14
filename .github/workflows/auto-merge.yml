@@ -892,6 +892,25 @@ jobs:
               *) comment_once "$1" ;;
             esac
           }
+          # Green, but behind the base. Without branch protection that asks for an up-to-date branch GitHub shows such a
+          # head as CLEAN, and a squash then puts a tree on the base that no PR run checked: the push run of the default
+          # branch repeats the whole CI (2026-12-14: 25-90 min per Dependabot bump, and the merge queue waited behind
+          # each). With the app a Dependabot head is brought up instead, so its PR run checks the tree that merges; the
+          # merge after it (two commits: a squash of exactly that tree) is what the kit's _pr_run.sh takes over on the
+          # default branch. The app's own catch-up of the last 3 h is not brought up again (red_action `wait`): with a base
+          # that moves faster than the CI, each catch-up would start the whole PR CI anew; the six-hourly run brings the next
+          # one. Another kind of PR, no app or a compare without a number: squash as before.
+          green_behind() {
+            [ "${KIND:-}" = dependabot ] && [ "$WITH_APP" = true ] && [[ "${BEHIND_BY:-}" =~ ^[0-9]+$ ]] && [ "$BEHIND_BY" -gt 0 ]
+          }
+          on_green_behind() {
+            local young
+            young="$(gh api "repos/$REPO/commits/$HEAD_SHA" | young_catchup "$APP_LOGIN" "$(date +%s)")" || young=0
+            case "$(red_action "$BEHIND_BY" "$WITH_APP" "$young")" in
+              update) bring_up "green, but $BEHIND_BY commits behind $BASE — brought up, so the PR run checks the tree that merges (a squash would repeat the whole CI on $BASE)" ;;
+              *) emit nothing "green, but $BEHIND_BY commits behind $BASE, and the head is the app's catch-up of the last 3 h — no squash (its push run would repeat the whole CI), the six-hourly run brings it up again" ;;
+            esac
+          }
           # Release attachments of a pin PR: expected from the SHA256SUMS of the release, actual at the head of the PR.
           # $1 = source repository, $2 = tag. Output: a summary (exit 0) or the reason (exit 1).
           check_attachments() {
@@ -1296,6 +1315,7 @@ jobs:
               if [[ "$raw" == *$'\n'* ]]; then text="${raw#*$'\n'}"; fi
             fi
             verdict="$(merge_way "$WITH_APP" "$HEAD_SHA" "$AUTHOR" "$(jq -r '.base.repo.private' <<<"$J")" "$line" <<<"$text")"
+            BEHIND_BY=""; read -r _ _ BEHIND_BY _ <<<"$line" || BEHIND_BY=""
             ref_re='^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$'
             if [ "$verdict" = ff ] && { ! [[ "$BASE" =~ $ref_re && "$BRANCH" =~ $ref_re ]] || [[ "$BASE$BRANCH" == *..* ]] \
                  || [ "$BASE" = "$BRANCH" ]; }; then
@@ -1322,7 +1342,12 @@ jobs:
             [ -z "$RED" ] || { on_red "check red ($RED)"; exit 0; }
             PENDING="$(jq -r '[.statusCheckRollup[] | select((.status // "COMPLETED") != "COMPLETED" or (.state // "") == "PENDING")] | length' <<<"$P")"
             case "$(jq -r '.mergeStateStatus' <<<"$P")" in
-              CLEAN) if [ "$PENDING" = "0" ]; then decide_merge_way; emit merge ""; exit 0; fi ;;
+              CLEAN)
+                if [ "$PENDING" = "0" ]; then
+                  decide_merge_way
+                  if [ "$MERGE_WAY" != ff ] && green_behind; then on_green_behind; exit 0; fi
+                  emit merge ""; exit 0
+                fi ;;
               BEHIND)
                 if [ "$WITH_APP" = "true" ]; then bring_up "branch outdated"; else emit nothing "branch outdated — without the app nobody brings it up (@dependabot rebase)"; fi
                 exit 0 ;;

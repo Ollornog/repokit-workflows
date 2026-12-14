@@ -87,6 +87,14 @@ zeigt, und nur, solange er noch auf den gemergten Kopf zeigt und kein offener PR
 in den Minuten zwischen Merge und Löschen einen neuen Kopf unter demselben Namen pushen und einen neuen PR öffnen;
 dieser Zweig bleibt.
 
+Einen grünen Dependabot-Kopf, der hinter der Basis liegt, squasht der Auto-Merge mit App nicht: Ohne Branch-Protection,
+die einen aktuellen Zweig verlangt, zeigt GitHub ihn als mergebar, und der Squash legte einen Baum auf die Basis, den kein
+PR-Lauf geprüft hat; der Push-Lauf des Standardzweigs wiederholt dann die ganze CI. Die App holt ihn erst nach
+(Merge-Commit der Basis), die PR-CI prüft den Baum, der gemergt wird, und der Squash dieses Kopfs trägt genau den
+geprüften Baum; das Kit-Skript `scripts/_pr_run.sh` übernimmt dessen PR-Lauf auf dem Standardzweig. Ist der Kopf schon
+das Nachholen der App aus den letzten drei Stunden, wartet das nächste auf den Sechs-Stunden-Lauf (dieselbe Regel wie
+bei einem roten Kopf).
+
 ## Wöchentlicher Neubau
 
 Mit einem zweiten Zeitplan im Aufrufer ruft `rebuild-check` das `scripts/_release_automatik.py neubau` des aufrufenden

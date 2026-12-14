@@ -404,6 +404,43 @@ class DependabotTest(CheckCase):
         out = self.run_db([DB_COMMIT, catch_up()], merge="BEHIND", fixtures=head_commit(60))
         self.assertEqual((out["action"], out["reason"]), ("update", "branch outdated"), out["log"])
 
+    def test_a_green_head_behind_the_base_is_brought_up_not_squashed(self):
+        """2026-12-14: without strict branch protection GitHub shows a head behind the base as CLEAN, and the squash put a
+        tree on the base that no PR run checked (each bot merge ran the whole CI on the default branch). With the app a
+        Dependabot head is brought up first; the app's young catch-up waits for the six-hourly run instead."""
+        behind = good_compare("dependabot[bot]")
+        behind["behind_by"] = 2
+        out = self.run_db([DB_COMMIT], compare=behind)
+        self.assertEqual((out["action"], out["base"], out["branch"]), ("update", "main", self.BRANCH), out["log"])
+        self.assertIn("green, but 2 commits behind main — brought up", out["reason"])
+        self.assertIn("merge way: squash: 2 commits behind the base", out["log"])
+        # The app's own catch-up of the last 3 h: no second catch-up, no squash.
+        when = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        young = {f"repos/{REPO}/commits/{HEAD}": {
+            "author": {"login": APP}, "parents": [{"sha": "d" * 40}, {"sha": BASE_SHA}],
+            "commit": {"message": "Merge main into x [dependabot skip]", "committer": {"date": when}}}}
+        out = self.run_db([DB_COMMIT, catch_up()], compare=behind, fixtures=young)
+        self.assertAction(out, "nothing")
+        self.assertIn("green, but 2 commits behind main, and the head is the app's catch-up of the last 3 h", out["reason"])
+        self.assertEqual((out.get("base", ""), out.get("branch", "")), ("", ""), out["log"])
+        # An unreadable head commit is no young catch-up: brought up.
+        out = self.run_db([DB_COMMIT, catch_up()], compare=behind)
+        self.assertAction(out, "update")
+        # Squash as before: without the app, no number of commits behind, not behind (a catch-up head two commits ahead,
+        # whose squash carries exactly the checked tree), another kind of PR.
+        out = self.run_db([DB_COMMIT], compare=behind, env={"WITH_APP": "false"})
+        self.assertEqual((out["action"], out["merge_way"]), ("merge", "squash"), out["log"])
+        out = self.run_db([DB_COMMIT], compare=False)
+        self.assertEqual((out["action"], out["merge_way"]), ("merge", "squash"), out["log"])
+        ahead2 = good_compare("dependabot[bot]")
+        ahead2["ahead_by"] = 2
+        out = self.run_db([DB_COMMIT, catch_up()], compare=ahead2, fixtures=young)
+        self.assertEqual((out["action"], out["merge_way"]), ("merge", "squash"), out["log"])
+        self.assertIn("2 commits ahead of the base", out["log"])
+        out = run_check(compare={**behind, "commits": good_compare("octo")["commits"]})
+        self.assertEqual((out["action"], out["merge_way"]), ("merge", "squash"), out["log"])
+        self.assertIn('if [ "$MERGE_WAY" != ff ] && green_behind; then on_green_behind; exit 0; fi', SCRIPT)
+
     def test_the_ecosystem_must_be_verified_by_a_required_check(self):
         out = self.run_db(dependabot_commit("requests"), env={"AUTO_ECOSYSTEMS": "github_actions"})
         self.assertAction(out, "comment", 'no required check verifies "pip"')
