@@ -7,6 +7,8 @@ secrets or permissions a caller has to pass.
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-14
+
 ### Fixed
 
 - `auto-merge.yml`: a green Dependabot head behind the base is brought up (with the app) instead of squashed. Without
