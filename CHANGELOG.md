@@ -7,6 +7,8 @@ secrets or permissions a caller has to pass.
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-14
+
 ### Added
 
 - `auto-merge.yml`: new input `pin_copies` (optional, default empty): a pin PR of the app may raise a copy of a file of
