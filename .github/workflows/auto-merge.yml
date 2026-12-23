@@ -274,7 +274,7 @@ jobs:
         id: source-token
         if: steps.source.outputs.name != ''
         continue-on-error: true
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc  # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e  # v3.5.0
         with:
           client-id: ${{ inputs.app_client_id }}
           private-key: ${{ secrets.AUTOMERGE_APP_KEY }}
@@ -306,7 +306,7 @@ jobs:
         id: copy-token
         if: steps.copies.outputs.names != ''
         continue-on-error: true
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc  # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e  # v3.5.0
         with:
           client-id: ${{ inputs.app_client_id }}
           private-key: ${{ secrets.AUTOMERGE_APP_KEY }}
@@ -1686,7 +1686,7 @@ jobs:
       - name: App token (only this repository, only the three permissions)
         id: app
         if: env.WITH_APP == 'true' && needs.decide.outputs.action != 'comment' && needs.decide.outputs.action != 'wait' && needs.decide.outputs.action != 'close'
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc  # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e  # v3.5.0
         with:
           client-id: ${{ inputs.app_client_id }}
           private-key: ${{ secrets.AUTOMERGE_APP_KEY }}
