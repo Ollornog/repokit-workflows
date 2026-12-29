@@ -614,7 +614,8 @@ class DependabotTest(CheckCase):
                      "patch": f"@@ -1 +1 @@\n-        uses: {app_token}@{'b' * 40}  # v3.4.0\n"
                               f"+        uses: {app_token}@{pin}  # v3.5.0\n"}]
 
-        def run(pin=new, shared_text=shared, repo=REPO, ref=sha, env=None, patch=True):
+        def run(pin=new, shared_text=shared, repo=REPO, ref=sha, env=None, patch=True, extra=(),
+                update_type="version-update:semver-minor"):
             fx = dict(empty) if repo == REPO else {f"repos/{repo}/contents/.github/workflows/ci.yml?ref={HEAD}":
                                                    {"content": b64("x: 1\n")}}
             if shared_text is not None:
@@ -622,8 +623,10 @@ class DependabotTest(CheckCase):
             f = files(pin)
             if not patch:
                 f[0].pop("patch")
+            f += list(extra)
             return run_check(author="dependabot[bot]", branch="dependabot/github_actions/klein-4c611ed624",
-                             commits=dependabot_commit(app_token), dby=ga_dby, files=f, repo=repo,
+                             commits=dependabot_commit(app_token, update_type=update_type), dby=ga_dby, files=f,
+                             repo=repo,
                              yq={"updates": [{"package-ecosystem": "github-actions", "directory": "/"}]}, fixtures=fx,
                              env={"WORKFLOWS_REPO": wr, "WORKFLOWS_SHA": sha, "REQUIRED_WORKFLOWS": "ci.yml",
                                   **(env or {})})
@@ -637,11 +640,20 @@ class DependabotTest(CheckCase):
         self.assertAction(run(shared_text=None), "comment", held)
         self.assertAction(run(patch=False), "comment", held)
         self.assertAction(run(env={"WORKFLOWS_SHA": ""}), "comment", held)
+        # A second file without a patch (too large) could pin another commit: held.
+        self.assertAction(run(extra=[{"status": "modified", "filename": ".github/workflows/release.yml"}]), "comment", held)
+        # Outside the workflow repository the running file decides, a major too (it already runs there).
+        self.assertAction(run(update_type="version-update:semver-major"), "merge", "")
         # In the workflow repository itself the wrapper calls the file locally: the PR head's file runs after the merge.
         out = run(repo=wr, ref=HEAD, env={"WORKFLOWS_SHA": sha})
         self.assertAction(out, "merge", "")
         self.assertIn(f"run it at the same commit", out["log"])
         self.assertAction(run(repo=wr, ref=sha, env={"WORKFLOWS_SHA": sha}), "comment", held)
+        # There the PR would vouch for itself: only a minor or patch step of exactly this dependency counts.
+        for t in ("version-update:semver-major", "unknown"):
+            with self.subTest(t):
+                self.assertAction(run(repo=wr, ref=HEAD, update_type=t), "comment", held)
+        self.assertAction(run(repo=wr, ref=HEAD, update_type="version-update:semver-patch"), "merge", "")
 
 
     def pin_bump(self, jobs, name="Ollornog/TinySesam", env=None, runs=None, expect_rc=0):

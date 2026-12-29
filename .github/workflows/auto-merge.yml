@@ -1356,20 +1356,36 @@ jobs:
                 fi
                 grep -qxE "${n//./\\.}(/.*)?" <<<"$RUNNING" && continue
                 # Pinned by the shared workflows at exactly the PR's new commit (e.g. actions/create-github-app-token,
-                # used here only in scheduled or tag workflows): this file runs that commit with this repository's
-                # app on every merge here (job `act`). The file as it runs is the commit of the call (job.workflow_sha);
-                # in this workflow repository the wrapper calls it locally, so the PR head's file runs right after the
-                # merge (a post-merge check, like `post_merge_verified`).
+                # used here only in scheduled or tag workflows): every merge of this repository already depends on that
+                # commit (this file runs it with the repository's app in job `act`); a broken one breaks the auto-merge
+                # first, and ci-wache reports it, so the bump adds no new risk. The file as it runs is the commit of the
+                # call (job.workflow_sha). In this workflow repository the wrapper calls it locally, so the PR head's
+                # file is read: it runs right after the merge (a post-merge check). There only a minor or patch step
+                # of exactly this dependency counts — the PR would otherwise vouch for itself.
                 if [ -z "${SHARED_REF+x}" ]; then
-                  if [ "${REPO,,}" = "${WORKFLOWS_REPO,,}" ]; then SHARED_REF="$HEAD_SHA"; else SHARED_REF="${WORKFLOWS_SHA:-}"; fi
+                  SELF=""
+                  if [ "${REPO,,}" = "${WORKFLOWS_REPO,,}" ]; then SELF=1; SHARED_REF="$HEAD_SHA"; else SHARED_REF="${WORKFLOWS_SHA:-}"; fi
                   SHARED_TEXT=""; PR_PATCHES=""
                   if [[ "$SHARED_REF" =~ ^[0-9a-f]{40}$ ]]; then
                     SHARED_TEXT="$(gh api "repos/$WORKFLOWS_REPO/contents/.github/workflows/auto-merge.yml?ref=$SHARED_REF" \
                       -q .content | base64 -d)" || SHARED_TEXT=""
-                    PR_PATCHES="$(gh api "repos/$REPO/pulls/$PR/files" --paginate -q '.[] | .patch // ""')" || PR_PATCHES=""
+                    # A file without a patch (too large) could pin another commit: then nothing is verified this way.
+                    PR_PATCHES="$(gh api "repos/$REPO/pulls/$PR/files" --paginate \
+                      -q '.[] | if .patch == null then "!no patch: \(.filename)" else .patch end')" || PR_PATCHES=""
+                    ! grep -q '^!no patch: ' <<<"$PR_PATCHES" || PR_PATCHES=""
                   fi
                 fi
-                if [ -n "$SHARED_TEXT" ] && [ -n "$PR_PATCHES" ] && pinned_by_shared "$n" "$SHARED_TEXT" <<<"$PR_PATCHES"; then
+                SHARED_STEP=1
+                if [ -n "$SELF" ]; then
+                  SHARED_STEP="$(workflows_update_types "$n" <<<"$MESSAGES")"
+                  if [ -n "$SHARED_STEP" ] && ! grep -qvxE 'version-update:semver-(minor|patch)' <<<"$SHARED_STEP"; then
+                    SHARED_STEP=1
+                  else
+                    SHARED_STEP=""
+                  fi
+                fi
+                if [ -n "$SHARED_STEP" ] && [ -n "$SHARED_TEXT" ] && [ -n "$PR_PATCHES" ] \
+                   && pinned_by_shared "$n" "$SHARED_TEXT" <<<"$PR_PATCHES"; then
                   echo "action \"$n\": the shared workflows ($WORKFLOWS_REPO at ${SHARED_REF:0:12}) run it at the same commit"
                   continue
                 fi
