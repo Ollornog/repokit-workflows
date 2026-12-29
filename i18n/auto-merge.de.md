@@ -30,7 +30,7 @@ und:
   Pflicht-Check abnimmt (`auto_ecosystems`), und bei GitHub Actions läuft jede gehobene Action in einem
   Pflicht-Workflow auf dem PR (oder steht in `post_merge_verified`, oder ist ein Action-Pin aus `action_pin_jobs`,
   oder die gemeinsamen Workflows pinnen sie auf denselben Commit, siehe unten). Auch Majors mergen.
-- **Eine Action, die die gemeinsamen Workflows auf dem neuen Commit laufen lassen** (nächstes Release nach 1.5.0):
+- **Eine Action, die die gemeinsamen Workflows auf dem neuen Commit laufen lassen** (seit 1.5.1):
   Jede hinzugefügte `uses:`-Zeile der Action im PR pinnt 40 Hex (eine Datei ohne Patch hält), und `auto-merge.yml` in
   der laufenden Fassung (der Commit des Aufrufs, `job.workflow_sha`) pinnt dieselbe Action in einer `uses:`-Zeile auf
   genau diesen Commit. Jeder Merge des Repositorys hängt schon an diesem Commit (die Datei führt ihn mit der App des

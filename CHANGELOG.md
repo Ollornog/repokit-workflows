@@ -7,6 +7,8 @@ secrets or permissions a caller has to pass.
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-12-29
+
 ### Fixed
 
 - `auto-merge.yml`: a Dependabot bump of `actions/create-github-app-token` was held in every repository ("runs in no
