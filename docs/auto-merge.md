@@ -26,7 +26,21 @@ A PR merges once every required workflow ran green for exactly its head and GitH
 
 - **Dependabot:** all commits from Dependabot (or the app's catch-up merge commit), an ecosystem that a required check
   verifies (`auto_ecosystems`), and for GitHub Actions every updated action runs in a required workflow on the PR (or
-  is listed in `post_merge_verified`, or is an action pin listed in `action_pin_jobs`). Majors merge too.
+  is listed in `post_merge_verified`, or is an action pin listed in `action_pin_jobs`, or is pinned at the same commit
+  by the shared workflows, below). Majors merge too.
+- **An action the shared workflows run at the new commit** (next release after 1.5.0): every added `uses:` line of
+  the action in the PR pins 40 hex (a file without a patch holds), and `auto-merge.yml` as it runs (the commit of the
+  call, `job.workflow_sha`) pins the same action at that commit in a `uses:` line. Every merge of the repository already
+  depends on that commit (the file runs it with the repository's app in job `act`); a broken one breaks the auto-merge
+  first, and ci-wache reports it, so the bump adds no new risk. This is the case of `actions/create-github-app-token`: a repository uses it only
+  in scheduled or tag workflows (Renovate, release), no required workflow runs it on the PR, and no PR could mint a
+  token (Dependabot PRs get no Actions secrets). Since kit 0.96.0 Dependabot raises that pin in every repository, and
+  every bump was held. The order is: this repository raises its own pin, a release follows, a calling repository takes
+  the release (bump of this workflow repository, below), then its own bump of the action merges at the next check (the
+  six-hourly run, or `@dependabot rebase`). Another commit, an unreadable file or an unreadable diff holds as before.
+  In this repository itself the wrapper calls the file locally, so the PR head's file is read: it runs right after the
+  merge (a post-merge check like `post_merge_verified`; the callers stay on their tag until the release). There the PR
+  would vouch for itself, so only a minor or patch step of exactly this dependency counts (Dependabot's update type).
 - **Bump of this workflow repository** (since 1.5.0): a minor or patch step merges like any green Dependabot bump. It
   needs all of: Dependabot's update type of every entry of this repository is `semver-minor` or `semver-patch`; the diff
   raises every pin (`@<40 hex>  # vX.Y.Z`) to one commit and one higher version in the same major (at least 1); and that

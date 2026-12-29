@@ -324,6 +324,8 @@ jobs:
           APP_LOGIN: ${{ inputs.app_login }}
           # This file's own repository: a Dependabot PR that bumps it is never merged here (the bump is accompanied).
           WORKFLOWS_REPO: ${{ job.workflow_repository }}
+          # The commit of this file as it runs: an action pinned here at the PR's new commit counts as verified.
+          WORKFLOWS_SHA: ${{ job.workflow_sha }}
           REQUIRED_WORKFLOWS: ${{ inputs.required_workflows }}
           AUTO_ECOSYSTEMS: ${{ inputs.auto_ecosystems }}
           POST_MERGE_VERIFIED: ${{ inputs.post_merge_verified }}
@@ -950,6 +952,23 @@ jobs:
             [ -n "$seen" ] || { echo "job $want did not run"; return 1; }
             return 0
           }
+          # Do the shared workflows pin an updated action at exactly the PR's new commit? $1 = action name, $2 = the text
+          # of auto-merge.yml as it runs, stdin = the patches of the PR. Every added `uses: <action>[/<path>]@` line must
+          # pin 40 hex, and a `uses:` line of $2 (not a comment) must pin the same action at that commit; at least one
+          # added line. Exit 0, else 1.
+          pinned_by_shared() {
+            local n="${1//./\\.}" shared="$2" line sha seen="" re
+            re="^\+[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*${n}(/[^@[:space:]]*)?@([^[:space:]]*)"
+            while IFS= read -r line || [ -n "$line" ]; do
+              [[ "$line" =~ $re ]] || continue
+              sha="${BASH_REMATCH[3]}"
+              [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || return 1
+              grep -qE "^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*${n}(/[^@[:space:]]*)?@${sha}([[:space:]]|$)" \
+                <<<"$shared" || return 1
+              seen=1
+            done
+            [ -n "$seen" ]
+          }
           # Does a Dependabot PR bump this workflow repository? stdin = the dependency names, $1 = WORKFLOWS_REPO.
           bumps_workflows_repo() {
             local n
@@ -1336,6 +1355,40 @@ jobs:
                   echo "action \"$n\": the shared workflows, a minor or patch step of a tagged release"; continue
                 fi
                 grep -qxE "${n//./\\.}(/.*)?" <<<"$RUNNING" && continue
+                # Pinned by the shared workflows at exactly the PR's new commit (e.g. actions/create-github-app-token,
+                # used here only in scheduled or tag workflows): every merge of this repository already depends on that
+                # commit (this file runs it with the repository's app in job `act`); a broken one breaks the auto-merge
+                # first, and ci-wache reports it, so the bump adds no new risk. The file as it runs is the commit of the
+                # call (job.workflow_sha). In this workflow repository the wrapper calls it locally, so the PR head's
+                # file is read: it runs right after the merge (a post-merge check). There only a minor or patch step
+                # of exactly this dependency counts — the PR would otherwise vouch for itself.
+                if [ -z "${SHARED_REF+x}" ]; then
+                  SELF=""
+                  if [ "${REPO,,}" = "${WORKFLOWS_REPO,,}" ]; then SELF=1; SHARED_REF="$HEAD_SHA"; else SHARED_REF="${WORKFLOWS_SHA:-}"; fi
+                  SHARED_TEXT=""; PR_PATCHES=""
+                  if [[ "$SHARED_REF" =~ ^[0-9a-f]{40}$ ]]; then
+                    SHARED_TEXT="$(gh api "repos/$WORKFLOWS_REPO/contents/.github/workflows/auto-merge.yml?ref=$SHARED_REF" \
+                      -q .content | base64 -d)" || SHARED_TEXT=""
+                    # A file without a patch (too large) could pin another commit: then nothing is verified this way.
+                    PR_PATCHES="$(gh api "repos/$REPO/pulls/$PR/files" --paginate \
+                      -q '.[] | if .patch == null then "!no patch: \(.filename)" else .patch end')" || PR_PATCHES=""
+                    ! grep -q '^!no patch: ' <<<"$PR_PATCHES" || PR_PATCHES=""
+                  fi
+                fi
+                SHARED_STEP=1
+                if [ -n "$SELF" ]; then
+                  SHARED_STEP="$(workflows_update_types "$n" <<<"$MESSAGES")"
+                  if [ -n "$SHARED_STEP" ] && ! grep -qvxE 'version-update:semver-(minor|patch)' <<<"$SHARED_STEP"; then
+                    SHARED_STEP=1
+                  else
+                    SHARED_STEP=""
+                  fi
+                fi
+                if [ -n "$SHARED_STEP" ] && [ -n "$SHARED_TEXT" ] && [ -n "$PR_PATCHES" ] \
+                   && pinned_by_shared "$n" "$SHARED_TEXT" <<<"$PR_PATCHES"; then
+                  echo "action \"$n\": the shared workflows ($WORKFLOWS_REPO at ${SHARED_REF:0:12}) run it at the same commit"
+                  continue
+                fi
                 # Verified after the merge: only what the repository enters that way (the kit checks that the action
                 # stands in a post-merge workflow).
                 case " ${POST_MERGE_VERIFIED:-} " in

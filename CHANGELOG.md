@@ -9,6 +9,16 @@ secrets or permissions a caller has to pass.
 
 ### Fixed
 
+- `auto-merge.yml`: a Dependabot bump of `actions/create-github-app-token` was held in every repository ("runs in no
+  required workflow on the PR"). Since kit 0.96.0 Dependabot raises that pin in each repository, where it runs only in
+  scheduled or tag workflows (Renovate, release), and no PR can mint an app token. Now an updated action counts as
+  verified when `auto-merge.yml` as it runs (`job.workflow_sha`) pins the same action at exactly the PR's new commit:
+  every merge of the repository already depends on that commit (job `act`), so the bump adds no new risk. In this
+  repository itself the PR head's file is read (the wrapper calls it locally; it runs right after the merge), and only
+  a minor or patch step of that dependency counts. Another commit, a file without a patch, an unreadable file or diff
+  still holds. New helper `pinned_by_shared`, tests in `tests/test_helpers.py` and `tests/test_decide.py`. No
+  new input, secret or permission.
+
 - `tests/test_repo.py`: the PyPI host is an allowed host in the address check. Kit 0.101.1 names it in `tests/_kit/automerge.py`,
   so the kit update PR was red on "only neutral example addresses" since 2026-12-17.
 

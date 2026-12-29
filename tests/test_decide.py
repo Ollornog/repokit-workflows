@@ -598,6 +598,63 @@ class DependabotTest(CheckCase):
         self.assertAction(out, "merge")
         self.assertIn('action "actions/checkout": verified after the merge', out["log"])
 
+    def test_an_action_the_shared_workflows_pin_at_the_new_commit_is_verified(self):
+        """actions/create-github-app-token runs in this repository only in scheduled and tag workflows (renovate,
+        release): no required workflow on the PR verifies it, and no PR can mint an app token (Dependabot gets no
+        secrets). The shared auto-merge.yml runs it with this repository's app on every merge (job `act`): a bump to
+        exactly the commit the running file pins merges; another commit, an unreadable file or an unreadable diff holds."""
+        app_token = "actions/create-github-app-token"
+        wr, sha, new, other = "Ollornog/repokit-workflows", "9" * 40, "a" * 40, "c" * 40
+        ga_dby = "version: 2\nupdates:\n  - package-ecosystem: github-actions\n    directory: /\n"
+        shared = f"jobs:\n  act:\n    steps:\n      - uses: {app_token}@{new}  # v3.5.0\n"
+        empty = {f"repos/{REPO}/contents/.github/workflows/ci.yml?ref={HEAD}": {"content": b64("x: 1\n")}}
+
+        def files(pin):
+            return [{"status": "modified", "filename": ".github/workflows/renovate.yml",
+                     "patch": f"@@ -1 +1 @@\n-        uses: {app_token}@{'b' * 40}  # v3.4.0\n"
+                              f"+        uses: {app_token}@{pin}  # v3.5.0\n"}]
+
+        def run(pin=new, shared_text=shared, repo=REPO, ref=sha, env=None, patch=True, extra=(),
+                update_type="version-update:semver-minor"):
+            fx = dict(empty) if repo == REPO else {f"repos/{repo}/contents/.github/workflows/ci.yml?ref={HEAD}":
+                                                   {"content": b64("x: 1\n")}}
+            if shared_text is not None:
+                fx[f"repos/{wr}/contents/.github/workflows/auto-merge.yml?ref={ref}"] = {"content": b64(shared_text)}
+            f = files(pin)
+            if not patch:
+                f[0].pop("patch")
+            f += list(extra)
+            return run_check(author="dependabot[bot]", branch="dependabot/github_actions/klein-4c611ed624",
+                             commits=dependabot_commit(app_token, update_type=update_type), dby=ga_dby, files=f,
+                             repo=repo,
+                             yq={"updates": [{"package-ecosystem": "github-actions", "directory": "/"}]}, fixtures=fx,
+                             env={"WORKFLOWS_REPO": wr, "WORKFLOWS_SHA": sha, "REQUIRED_WORKFLOWS": "ci.yml",
+                                  **(env or {})})
+
+        held = f'action "{app_token}" runs in no required workflow on the PR'
+        out = run()
+        self.assertAction(out, "merge", "")
+        self.assertIn(f'action "{app_token}": the shared workflows ({wr} at {sha[:12]}) run it at the same commit',
+                      out["log"])
+        self.assertAction(run(pin=other), "comment", held)
+        self.assertAction(run(shared_text=None), "comment", held)
+        self.assertAction(run(patch=False), "comment", held)
+        self.assertAction(run(env={"WORKFLOWS_SHA": ""}), "comment", held)
+        # A second file without a patch (too large) could pin another commit: held.
+        self.assertAction(run(extra=[{"status": "modified", "filename": ".github/workflows/release.yml"}]), "comment", held)
+        # Outside the workflow repository the running file decides, a major too (it already runs there).
+        self.assertAction(run(update_type="version-update:semver-major"), "merge", "")
+        # In the workflow repository itself the wrapper calls the file locally: the PR head's file runs after the merge.
+        out = run(repo=wr, ref=HEAD, env={"WORKFLOWS_SHA": sha})
+        self.assertAction(out, "merge", "")
+        self.assertIn(f"run it at the same commit", out["log"])
+        self.assertAction(run(repo=wr, ref=sha, env={"WORKFLOWS_SHA": sha}), "comment", held)
+        # There the PR would vouch for itself: only a minor or patch step of exactly this dependency counts.
+        for t in ("version-update:semver-major", "unknown"):
+            with self.subTest(t):
+                self.assertAction(run(repo=wr, ref=HEAD, update_type=t), "comment", held)
+        self.assertAction(run(repo=wr, ref=HEAD, update_type="version-update:semver-patch"), "merge", "")
+
 
     def pin_bump(self, jobs, name="Ollornog/TinySesam", env=None, runs=None, expect_rc=0):
         """A Dependabot bump of an action pin without action.yml (it runs in no workflow), ci.yml run 11 with `jobs`."""
