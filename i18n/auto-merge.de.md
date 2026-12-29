@@ -28,8 +28,21 @@ und:
 
 - **Dependabot:** alle Commits von Dependabot (oder der Nachzug-Merge-Commit der App), ein Ökosystem, das ein
   Pflicht-Check abnimmt (`auto_ecosystems`), und bei GitHub Actions läuft jede gehobene Action in einem
-  Pflicht-Workflow auf dem PR (oder steht in `post_merge_verified`, oder ist ein Action-Pin aus `action_pin_jobs`).
-  Auch Majors mergen.
+  Pflicht-Workflow auf dem PR (oder steht in `post_merge_verified`, oder ist ein Action-Pin aus `action_pin_jobs`,
+  oder die gemeinsamen Workflows pinnen sie auf denselben Commit, siehe unten). Auch Majors mergen.
+- **Eine Action, die die gemeinsamen Workflows auf dem neuen Commit laufen lassen** (seit 1.5.1): Jede hinzugefügte
+  `uses:`-Zeile der Action im PR pinnt 40 Hex, und `auto-merge.yml` in der laufenden Fassung (der Commit des Aufrufs,
+  `job.workflow_sha`) pinnt dieselbe Action in einer `uses:`-Zeile auf genau diesen Commit. Diese Datei führt sie bei
+  jedem Merge dort mit der App des Repositorys aus (Job `act`), der Commit ist also im Repository abgenommen. Das ist der
+  Fall `actions/create-github-app-token`: Ein Repository nutzt sie nur in zeitgesteuerten oder Tag-Workflows (Renovate,
+  Release), kein Pflicht-Workflow führt sie auf dem PR aus, und kein PR könnte ein Token holen (Dependabot-PRs bekommen
+  keine Actions-Secrets). Seit Kit 0.96.0 hebt Dependabot diesen Pin in jedem Repository, und jeder Bump blieb liegen.
+  Die Reihenfolge: Dieses Repository hebt seinen eigenen Pin, ein Release folgt, ein aufrufendes Repository übernimmt das
+  Release (Bump dieses Workflow-Repositorys, unten), danach mergt sein eigener Bump der Action bei der nächsten Prüfung
+  (Sechs-Stunden-Lauf oder `@dependabot rebase`). Ein anderer Commit, eine unlesbare Datei oder ein unlesbarer Diff
+  halten wie bisher. In diesem Repository selbst ruft der Wrapper die Datei lokal auf, gelesen wird also die Datei des
+  PR-Kopfs: Sie läuft direkt nach dem Merge (eine Nachlauf-Abnahme wie `post_merge_verified`; die Aufrufer bleiben bis
+  zum Release auf ihrem Tag).
 - **Bump dieses Workflow-Repos** (seit 1.5.0): Ein Minor- oder Patch-Sprung mergt wie jeder grüne Dependabot-Bump.
   Dazu muss alles gelten: Dependabots Update-Typ jedes Eintrags dieses Repos ist `semver-minor` oder `semver-patch`;
   der Diff hebt jeden Pin (`@<40 hex>  # vX.Y.Z`) auf einen Commit und eine höhere Version im selben Major (mindestens

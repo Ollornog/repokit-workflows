@@ -43,7 +43,7 @@ class HelperBlockTest(HelperCase):
                      "attachment_expected", "attachments_ok", "docs_path", "only_docs", "is_translation", "language_free",
                      "is_german", "merge_way", "without_date", "wait_left", "first_sighting", "bumps_workflows_repo",
                      "workflows_update_types", "workflows_pin_step", "pin_job", "job_verdict", "young_catchup", "workflow_file", "new_pins", "copies_plan",
-                     "companion_ok"):
+                     "companion_ok", "pinned_by_shared"):
             r = self.bash(f"type -t {name}")
             self.assertEqual((r.returncode, r.stdout.strip()), (0, "function"), name)
 
@@ -161,6 +161,58 @@ class PinJobTest(HelperCase):
         self.assertEqual(verdict("success abbild\nskipped abbild\n"), (1, "job abbild: skipped"), "every line counts")
         self.assertEqual(verdict("success lint\nsuccess abbild-linien\n"), (1, "job abbild did not run"))
         self.assertEqual(verdict(""), (1, "job abbild did not run"))
+
+
+class PinnedBySharedTest(HelperCase):
+    """`pinned_by_shared`: $1 = action, $2 = the shared auto-merge.yml as it runs, stdin = the patches of the PR."""
+
+    A = "actions/create-github-app-token"
+    NEW = "a" * 40
+    OLD = "b" * 40
+    SHARED = (f"jobs:\n  act:\n    steps:\n      - name: token\n        uses: {A}@{NEW}  # v3.5.0\n"
+              f"      - uses: actions/checkout@{OLD}  # v6\n")
+
+    def patch(self, *added: str) -> str:
+        return "".join(f"@@ -1,2 +1,2 @@\n-        uses: {self.A}@{self.OLD}  # v3.4.0\n+{a}\n" for a in added)
+
+    def pinned(self, stdin: str, shared: str = SHARED, action: str = A) -> bool:
+        r = self.bash('pinned_by_shared "$1" "$2"', stdin, args=(action, shared))
+        self.assertIn(r.returncode, (0, 1), r.stderr)
+        return r.returncode == 0
+
+    def test_the_same_commit_in_every_file_is_verified(self):
+        self.assertTrue(self.pinned(self.patch(f"        uses: {self.A}@{self.NEW}  # v3.5.0")))
+        self.assertTrue(self.pinned(self.patch(f"        uses: {self.A}@{self.NEW}  # v3.5.0",
+                                               f"      - uses: {self.A}@{self.NEW}")))
+
+    def test_another_commit_is_not(self):
+        self.assertFalse(self.pinned(self.patch(f"        uses: {self.A}@{'c' * 40}  # v3.5.0")))
+        # One file at the shared commit, another one elsewhere: held.
+        self.assertFalse(self.pinned(self.patch(f"        uses: {self.A}@{self.NEW}  # v3.5.0",
+                                                f"        uses: {self.A}@{'c' * 40}  # v3.5.0")))
+
+    def test_a_tag_or_a_short_sha_is_not(self):
+        self.assertFalse(self.pinned(self.patch(f"        uses: {self.A}@v3.5.0")))
+        self.assertFalse(self.pinned(self.patch(f"        uses: {self.A}@{self.NEW[:12]}")))
+
+    def test_no_added_line_of_the_action_is_not(self):
+        self.assertFalse(self.pinned(""))
+        self.assertFalse(self.pinned(self.patch(f"        uses: actions/checkout@{self.OLD}  # v6")))
+
+    def test_the_shared_file_must_pin_the_same_action(self):
+        # Another action at that commit, a comment, a mention in a script, a longer name: none of them is a run.
+        for shared in (f"      - uses: actions/checkout@{self.NEW}\n",
+                       f"      # uses: {self.A}@{self.NEW}\n",
+                       f"        run: echo uses: {self.A}@{self.NEW}\n",
+                       f"        uses: {self.A}-fork@{self.NEW}\n"):
+            with self.subTest(shared):
+                self.assertFalse(self.pinned(self.patch(f"        uses: {self.A}@{self.NEW}"), shared=shared))
+
+    def test_a_dot_in_the_name_is_no_wildcard(self):
+        shared = f"      - uses: o/a.b@{self.NEW}\n"
+        self.assertTrue(self.pinned(f"+      - uses: o/a.b@{self.NEW}\n", shared=shared, action="o/a.b"))
+        self.assertFalse(self.pinned(f"+      - uses: o/axb@{self.NEW}\n", shared=f"      - uses: o/axb@{self.NEW}\n",
+                                     action="o/a.b"))
 
 
 class BumpsWorkflowsRepoTest(HelperCase):
