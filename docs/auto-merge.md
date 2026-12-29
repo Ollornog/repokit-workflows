@@ -28,7 +28,7 @@ A PR merges once every required workflow ran green for exactly its head and GitH
   verifies (`auto_ecosystems`), and for GitHub Actions every updated action runs in a required workflow on the PR (or
   is listed in `post_merge_verified`, or is an action pin listed in `action_pin_jobs`, or is pinned at the same commit
   by the shared workflows, below). Majors merge too.
-- **An action the shared workflows run at the new commit** (next release after 1.5.0): every added `uses:` line of
+- **An action the shared workflows run at the new commit** (since 1.5.1): every added `uses:` line of
   the action in the PR pins 40 hex (a file without a patch holds), and `auto-merge.yml` as it runs (the commit of the
   call, `job.workflow_sha`) pins the same action at that commit in a `uses:` line. Every merge of the repository already
   depends on that commit (the file runs it with the repository's app in job `act`); a broken one breaks the auto-merge
