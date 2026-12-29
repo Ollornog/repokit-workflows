@@ -50,7 +50,7 @@ treffer = hygiene.pruefe_private_infrastruktur(str(ROOT), FILES, POLICY, PROJECT
 r.check("no private infrastructure", not treffer, " | ".join(sorted(set(treffer))[:4]))
 adressen = hygiene.pruefe_adressen(str(ROOT), FILES, POLICY, zusaetzliche_hosts=[
     r"keepachangelog\.com", r"semver\.org", r"(www\.)?contributor-covenant\.org",
-    r"docs\.renovatebot\.com"])
+    r"docs\.renovatebot\.com", r"pypi\.org"])
 r.check("only neutral example addresses", not adressen, " | ".join(sorted(set(adressen))[:4]))
 blank = hygiene.pruefe_blanke_adressen(str(ROOT), FILES, POLICY,
                                        grundstock=["keepachangelog.com", "semver.org", "contributor-covenant.org", "docs.renovatebot.com",

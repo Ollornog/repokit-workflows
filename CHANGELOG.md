@@ -7,6 +7,11 @@ secrets or permissions a caller has to pass.
 
 ## [Unreleased]
 
+### Fixed
+
+- `tests/test_repo.py`: the PyPI host is an allowed host in the address check. Kit 0.101.1 names it in `tests/_kit/automerge.py`,
+  so the kit update PR was red on "only neutral example addresses" since 2026-12-17.
+
 ## [1.5.0] - 2026-12-14
 
 ### Changed
