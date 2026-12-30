@@ -112,6 +112,16 @@ carries the label `waiting-period`.
 A pin PR stacked on a younger, green, non-draft pin PR waits for it; when the PR below loses its right of way (draft,
 red, older than 6 h) the stacked one merges and closes it.
 
+## Pin PR in conflict
+
+A pin PR of the app (with the app configured) that conflicts with the base is set up again instead of lying: `decide`
+re-applies the PR's pin lines (`image: <name>:<tag>@sha256:<digest>`, or `<key>: <40 hex>` inventory lines) to the files
+as the base has them now, and `act` writes one commit on the base head and force-pushes the bot branch `pin/…` to it
+(the state a rebuild of the source would make). The PR CI then runs on the new head and the PR merges as usual. Only while
+the branch still stands at the checked head, and only when every commit of the PR is the app's. A PR that carries more
+than modified pin-line files (attachments, copies, fragments), whose image the base no longer has, or whose pins the base
+already carries stays: one comment says why, by hand. A stacked pin PR is left to its stack.
+
 ## Merge way
 
 With the app, a PR that is exactly one commit on top of the base is merged by fast-forward (the base then carries the

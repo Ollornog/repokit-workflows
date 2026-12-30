@@ -1184,6 +1184,79 @@ class PinPrTest(CheckCase):
         self.assertAction(out, "comment", "pin PR changes more than <folder>/<name>/compose.yaml")
 
 
+class RepinConflictingPinPrTest(CheckCase):
+    """A pin PR of the app in conflict with the base is set up again on the base head, not left lying."""
+    BASE_SHA = "b" * 40
+    D3 = "3" * 64
+    BASE_TEXT = ("services:\n  app:\n    image: " + PIN_PREFIX + "widget:v0.26.1@sha256:" + "3" * 64
+                 + "\n    container_name: app\n    restart: always\n")
+
+    def run_repin(self, *, base_text=None, files=None, env=None, merge="DIRTY", with_app="true", **fx):
+        fixtures = {"repos/O/fleet/git/ref/heads/main": {"object": {"sha": self.BASE_SHA}},
+                    f"repos/O/fleet/contents/{COMPOSE}?ref={self.BASE_SHA}": base_text or self.BASE_TEXT,
+                    f"repos/O/fleet/git/commits/{self.BASE_SHA}": {"tree": {"sha": "c" * 40}}}
+        fixtures.update(fx)
+        return pin_run(old="v0.26.2", new="v0.26.3", changelog=PinPrTest.GOOD, merge=merge, files=files,
+                       fixtures=fixtures, env={"WITH_APP": with_app, **(env or {})})
+
+    def test_the_pin_is_set_up_again_on_the_base_head(self):
+        out = self.run_repin()
+        self.assertAction(out, "repin")
+        self.assertEqual((out["repin_base"], out["base"], out["branch"]), (self.BASE_SHA, "main", "pin/widget"))
+        body = json.loads(out["repin"])
+        self.assertEqual(body["base_tree"], "c" * 40)
+        self.assertEqual([(e["path"], e["mode"], e["type"]) for e in body["tree"]], [(COMPOSE, "100644", "blob")])
+        # What the base changed stays; only the pin line carries the new state of the PR.
+        self.assertEqual(body["tree"][0]["content"], self.BASE_TEXT.replace(
+            "widget:v0.26.1@sha256:" + "3" * 64, "widget:v0.26.3@sha256:" + "2" * 64))
+
+    def test_no_conflict_no_set_up(self):
+        out = self.run_repin(merge="CLEAN")
+        self.assertNotEqual(out["action"], "repin")
+        self.assertEqual(out.get("repin", ""), "")
+
+    def test_what_cannot_be_set_up_again_is_said_once_and_stays_by_hand(self):
+        patch = _wf.pin_patch(PIN_PREFIX + "widget", "v0.26.2", "v0.26.3")
+        for name, kw, why in (
+                ("the base has no line of the image", {"base_text": "services: {}\n"}, "no line of the base"),
+                ("the base already pins it", {"base_text": self.BASE_TEXT.replace("v0.26.1@sha256:" + "3" * 64, "v0.26.3@sha256:" + "2" * 64)},
+                 "already has these pins"),
+                ("a new file in the PR", {"files": [{"status": "modified", "filename": COMPOSE, "patch": patch},
+                                                     {"status": "added", "filename": "stacks/x/y.md", "patch": ENGLISH}]},
+                 "is added, not modified")):
+            with self.subTest(name):
+                out = self.run_repin(**kw)
+                if name == "a new file in the PR":
+                    # Such a PR is judged by its kind first (more than pin lines): no set-up either way.
+                    self.assertNotEqual(out["action"], "repin")
+                    continue
+                self.assertAction(out, "comment")
+                self.assertIn("conflict with main", out["reason"])
+                self.assertIn(why, out["reason"])
+                self.assertEqual(out.get("repin", ""), "")
+        # A base head that cannot be read: by hand as well.
+        sb_fx = {"repos/O/fleet/git/ref/heads/main": {"object": {"sha": "not a sha"}}}
+        self.assertAction(self.run_repin(**sb_fx), "comment")
+
+    def test_without_the_app_nobody_writes(self):
+        out = self.run_repin(with_app="false")
+        self.assertNotEqual(out["action"], "repin")
+
+    def test_the_act_step_writes_one_commit_on_the_base_head_and_moves_the_branch(self):
+        step = _wf.step(JOBS["act"], "Set a conflicting pin PR up again (app)")
+        self.assertIn("if: needs.decide.outputs.action == 'repin' && env.WITH_APP == 'true'", step)
+        for env in ("GH_TOKEN: ${{ steps.app.outputs.token }}", "BRANCH: ${{ needs.decide.outputs.branch }}",
+                    "HEAD_SHA: ${{ needs.decide.outputs.sha }}", "BASE_SHA: ${{ needs.decide.outputs.repin_base }}",
+                    "TREE_BODY: ${{ needs.decide.outputs.repin }}"):
+            self.assertIn(env, step)
+        run = _wf.run_block(step)
+        # Lease: only while the branch stands at the checked head; the parent is the base head; one forced move.
+        self.assertLess(run.index('[ "$NOW" = "$HEAD_SHA" ]'), run.index("git/trees"))
+        self.assertIn('-f "parents[]=$BASE_SHA"', run)
+        self.assertIn('gh api "repos/$REPO/git/refs/heads/$BRANCH" -X PATCH -f sha="$COMMIT" -F force=true', run)
+        self.assertNotIn("${{", run)
+
+
 class PinPrFlowTest(unittest.TestCase):
     """Order and wiring of the pin and app PR checks in the script (text)."""
 
@@ -1659,6 +1732,10 @@ class JobRightsTest(unittest.TestCase):
                    'gh api "repos/$REPO/issues/$PR/labels" -f "labels[]=waiting-period"',
                    'gh api "repos/$REPO/git/refs/heads/$BASE"', 'gh api "repos/$REPO/git/refs/heads/$BRANCH"',
                    'gh api "repos/$REPO/merges"',
+                   # A conflicting pin PR set up again: read the branch, one tree request that `decide` made, one commit
+                   # on the base head, the branch moved onto it (the `refs/heads/$BRANCH` entry above).
+                   'gh api "repos/$REPO/git/ref/heads/$BRANCH" -q', 'gh api "repos/$REPO/git/trees"', 'gh api "repos/$REPO/git/commits"',
+                   '{ echo "branch $BRANCH moved, nothing changed"',
                    # `delete-branch` reads the exact ref right before its DELETE: not at the merged head, it stays.
                    'gh api "repos/$REPO/git/ref/heads/$BRANCH" -q \'.object.sha\' 2>&1', '[ -n "$HEAD_SHA" ]',
                    '[ "$NOW" = "$HEAD_SHA" ]', '{ echo "branch $BRANCH is not at the merged head', '}',
@@ -1705,7 +1782,9 @@ class ActJobTest(unittest.TestCase):
         self.assertIn("continue-on-error: true", ff)
         self.assertIn("GH_TOKEN: ${{ steps.app.outputs.token }}", ff)
         self.assertIn('gh api "repos/$REPO/git/refs/heads/$BASE" -X PATCH -f sha="$HEAD_SHA" -F force=false', ff)
-        self.assertNotIn("force=true", TEXT)
+        # The only forced write of the workflow is the set-up of a conflicting pin PR (its own step, a pin branch).
+        self.assertEqual(TEXT.count("force=true"), 1)
+        self.assertIn("force=true", _wf.step(self.ACT, "Set a conflicting pin PR up again (app)"))
         squash = _wf.step(self.ACT, "Merge (app)")
         self.assertIn("(needs.decide.outputs.merge_way != 'ff' || steps.ff.outcome == 'failure')", squash)
         self.assertIn("--squash --delete-branch --match-head-commit", squash)
@@ -1722,7 +1801,7 @@ class ActJobTest(unittest.TestCase):
         self.assertNotIn("github.event.workflow_run.head_sha", part)
         # Fast-forward, squash with and without the app, the new check after a refused merge, and `confirm-merged`,
         # which compares the merged head.
-        self.assertEqual(part.count("HEAD_SHA: ${{ needs.decide.outputs.sha }}"), 5)
+        self.assertEqual(part.count("HEAD_SHA: ${{ needs.decide.outputs.sha }}"), 6)
 
     def test_a_refused_merge_checks_the_head_again_once(self):
         """TinySesam #667: two PRs merged in the same minute, the squash of the second was refused ("24 of 24 required
@@ -1766,7 +1845,7 @@ class ActJobTest(unittest.TestCase):
         self.assertEqual((out["action"], out["workflow_file"]), ("merge", ""), out["log"])
 
     def test_which_actions_run_the_job(self):
-        self.assertIn("""if: contains(fromJSON('["merge", "comment", "update", "hold", "wait", "close"]'), needs.decide.outputs.action)""",
+        self.assertIn("""if: contains(fromJSON('["merge", "comment", "update", "repin", "hold", "wait", "close"]'), needs.decide.outputs.action)""",
                       self.ACT)
         token = _wf.step(self.ACT, "App token (only this repository, only the three permissions)")
         self.assertIn("needs.decide.outputs.action != 'comment' && needs.decide.outputs.action != 'wait' && "

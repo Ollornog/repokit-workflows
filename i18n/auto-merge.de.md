@@ -122,6 +122,17 @@ ist; bis dahin trägt er das Label `waiting-period`.
 Ein Pin-PR, der auf einem jüngeren, grünen Pin-PR ohne Entwurf steht, wartet auf ihn; verliert der untere PR seinen
 Vorrang (Entwurf, rot, älter als 6 h), mergt der obere und schließt ihn.
 
+## Pin-PR im Konflikt
+
+Ein Pin-PR der App (bei konfigurierter App), der mit der Basis kollidiert, wird neu aufgesetzt, statt liegen zu bleiben:
+`decide` wendet die Pin-Zeilen des PR (`image: <name>:<tag>@sha256:<digest>` oder Inventarzeilen `<key>: <40 hex>`) auf
+die Dateien an, wie die Basis sie jetzt hat, und `act` schreibt einen Commit auf den Basis-Kopf und setzt den Bot-Zweig
+`pin/…` per Force-Push darauf (der Stand, den ein Neubau der Quelle erzeugt). Danach läuft die PR-CI auf dem neuen Kopf,
+und der PR mergt wie üblich. Nur solange der Zweig noch auf dem geprüften Kopf steht und jeder Commit des PR von der App
+stammt. Ein PR mit mehr als geänderten Pin-Zeilen-Dateien (Anhänge, Kopien, Fragmente), dessen Abbild die Basis nicht
+mehr hat oder dessen Pins die Basis schon trägt, bleibt liegen: ein Kommentar nennt den Grund, von Hand. Ein gestapelter
+Pin-PR bleibt seinem Stapel überlassen.
+
 ## Merge-Weg
 
 Mit App wird ein PR, der genau ein Commit über der Basis liegt, per Fast-Forward gemergt (die Basis trägt dann genau den

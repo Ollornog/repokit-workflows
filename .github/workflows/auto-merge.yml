@@ -248,6 +248,8 @@ jobs:
       with_app: ${{ steps.check.outputs.with_app }}
       post_merge: ${{ steps.check.outputs.post_merge }}
       workflow_file: ${{ steps.check.outputs.workflow_file }}
+      repin: ${{ steps.check.outputs.repin }}
+      repin_base: ${{ steps.check.outputs.repin_base }}
     steps:
       # Source repository of a pin PR: only its name, for the read token below. The check derives it again from the PR;
       # a wrong name here only means an unreadable changelog, and that holds the PR.
@@ -354,7 +356,7 @@ jobs:
               echo "post_merge=$(printf '%s\n' ${POST_MERGE_WORKFLOWS:-} | jq -Rnc '[inputs | select(. != "")]')"
               echo "follow_up=${FOLLOW_UP:-}"; echo "version=${VERSION:-}"; echo "merge_way=${MERGE_WAY:-squash}"
               echo "base=${BASE_OK:-}"; echo "branch=${BRANCH_OK:-}"; echo "superseded=${SUPERSEDED:-}"
-              echo "workflow_file=${WORKFLOW_FILE:-}"; } >> "$GITHUB_OUTPUT"
+              echo "workflow_file=${WORKFLOW_FILE:-}"; echo "repin=${REPIN:-}"; echo "repin_base=${REPIN_BASE:-}"; } >> "$GITHUB_OUTPUT"
             echo "$1${2:+: $2}"
           }
           # >>> helpers (plain bash without API, tested in tests/test_helpers.py)
@@ -562,6 +564,42 @@ jobs:
               if [ "${z:0:1}" = "-" ]; then minus+="${BASH_REMATCH[1]}"$'\n'; else plus+="${BASH_REMATCH[1]}"$'\n'; fi
             done
             [ "$n" -gt 0 ] && [ "$(sort <<<"$minus")" = "$(sort <<<"$plus")" ]
+          }
+          # Identity of a pin line, without its value: `<prefix>image: <name>` of `image: <name>:<tag>@sha256:<64 hex>`, or
+          # `<indent><key>:` of `<key>: <40 hex>`. Exit 1 for any other line.
+          repin_id() {
+            if [[ "$1" =~ ^(.*image:[[:space:]]*[^[:space:]@]+):[^:@/[:space:]]+@sha256:[0-9a-f]{64}[[:space:]]*$ ]] \
+               || [[ "$1" =~ ^([[:space:]]*[A-Za-z0-9_.-]+:)[[:space:]]*[0-9a-f]{40}[[:space:]]*$ ]]; then
+              printf '%s\n' "${BASH_REMATCH[1]}"
+            else
+              return 1
+            fi
+          }
+          # A conflicting pin PR set up again on the new base: $1 = the patch of one file of the PR (only pin lines, see
+          # repin_id, each image or key removed and added), $2 = the file as the base has it now. stdout = the base file
+          # with every pin line of the patch replaced by its new value (all other lines of the base stay); exit 1 and the
+          # reason on stderr when the patch holds anything else or a pin line of the patch has no line in the base.
+          repin_file() {
+            local -A add=() del=() hit=()
+            local z id i nl=1 lines=()
+            while IFS= read -r z || [ -n "$z" ]; do
+              case "$z" in "@@"*|" "*|"\ No newline"*|"") continue ;; esac
+              id="$(repin_id "${z:1}")" || { echo "not a pin line: ${z:0:80}" >&2; return 1; }
+              if [ "${z:0:1}" = "+" ]; then add["$id"]="${z:1}"; else del["$id"]=1; fi
+            done < "$1"
+            [ "${#add[@]}" -gt 0 ] || { echo "no pin line in the patch" >&2; return 1; }
+            for id in "${!add[@]}"; do [ -n "${del["$id"]+x}" ] || { echo "pin line added, not removed: $id" >&2; return 1; }; done
+            for id in "${!del[@]}"; do [ -n "${add["$id"]+x}" ] || { echo "pin line removed, not added: $id" >&2; return 1; }; done
+            [ -s "$2" ] || { echo "file not in the base" >&2; return 1; }
+            [ -z "$(tail -c1 "$2")" ] || nl=0
+            mapfile -t lines < "$2"
+            for i in "${!lines[@]}"; do
+              if id="$(repin_id "${lines[$i]}")" && [ -n "${add["$id"]+x}" ]; then
+                lines[i]="${add["$id"]}"; hit["$id"]=1
+              fi
+            done
+            for id in "${!add[@]}"; do [ -n "${hit["$id"]+x}" ] || { echo "no line of the base for $id" >&2; return 1; }; done
+            if [ "$nl" = 1 ]; then printf '%s\n' "${lines[@]}"; else printf '%s\n' "${lines[@]:0:${#lines[@]}-1}"; printf '%s' "${lines[-1]}"; fi
           }
           # Inventory pin lines. stdin = one line per file outside <folder>/<name>/compose.yaml:
           # "<status>\x1f<file>\x1f<patch base64>"; $1 = PIN_FRAGMENTS (folder or empty), further = PIN_LINES entries
@@ -1613,6 +1651,44 @@ jobs:
               echo "stacked on #$B_NR, which no longer has right of way (${VERDICT#over }) — goes on, closes #$B_NR after the merge"
             fi
           fi
+          # A pin PR of the app that conflicts with the base (a rolling PR whose pin line the base changed since): the pin
+          # is set up again, not left lying (a fleet repository's pin PR sat days in conflict). Reads the PR's files and
+          # the files of the base head; the tree request with the new content of each file goes to `act` (one commit on the
+          # base head, the bot branch force-pushed — the same state a rebuild of the source makes). Only files whose every
+          # changed line is a pin line (repin_file), and only a branch whose commits are all the app's (checked above).
+          # Stdout = the tree request, stderr = the reason; exit 1 without one.
+          repin_plan() {
+            local raw st f p64 tmp tree plan="[]"
+            tmp="$RUNNER_TEMP/repin"; mkdir -p "$tmp"
+            raw="$(gh api "repos/$REPO/pulls/$PR/files" --paginate \
+              -q '.[] | "\(.status)\u001f\(.filename)\u001f\(.patch // "" | @base64)"')" || { echo "files of the PR not readable" >&2; return 1; }
+            while IFS=$'\x1f' read -r st f p64; do
+              [ -n "$f" ] || continue
+              [ "$st" = modified ] || { echo "$f is $st, not modified" >&2; return 1; }
+              [[ "$f" =~ ^[A-Za-z0-9_-][A-Za-z0-9._/-]*$ && "$f" != *..* ]] || { echo "file name $f" >&2; return 1; }
+              base64 -d <<<"$p64" > "$tmp/patch" 2>/dev/null && [ -s "$tmp/patch" ] || { echo "$f has no readable patch" >&2; return 1; }
+              gh api "repos/$REPO/contents/$f?ref=$REPIN_BASE" -H "Accept: application/vnd.github.raw" > "$tmp/base" < /dev/null \
+                || { echo "$f not readable on $BASE" >&2; return 1; }
+              repin_file "$tmp/patch" "$tmp/base" > "$tmp/new" || { echo "$f" >&2; return 1; }
+              if cmp -s "$tmp/base" "$tmp/new"; then continue; fi
+              plan="$(jq -c --arg p "$f" --rawfile c "$tmp/new" '. + [{path: $p, mode: "100644", type: "blob", content: $c}]' <<<"$plan")"
+            done <<<"$raw"
+            [ "$plan" != "[]" ] || { echo "the base already has these pins" >&2; return 1; }
+            tree="$(gh api "repos/$REPO/git/commits/$REPIN_BASE" -q '.tree.sha')" || { echo "tree of $BASE not readable" >&2; return 1; }
+            jq -c --arg b "$tree" '{base_tree: $b, tree: .}' <<<"$plan"
+          }
+          if [ "$KIND" = pin ] && [ -z "${BELOW:-}" ] && [ "$WITH_APP" = true ] \
+             && [ "$(gh pr view "$PR" --repo "$REPO" --json mergeStateStatus | jq -r '.mergeStateStatus')" = DIRTY ]; then
+            REPIN_BASE="$(gh api "repos/$REPO/git/ref/heads/$BASE" -q .object.sha)" || REPIN_BASE=""
+            if [[ "$REPIN_BASE" =~ ^[0-9a-f]{40}$ ]] && REPIN="$(repin_plan 2> "$RUNNER_TEMP/repin-why")"; then
+              BASE_OK="$BASE"; BRANCH_OK="$BRANCH"
+              emit repin "conflict with $BASE — the pin is set up again on ${REPIN_BASE:0:7}"
+            else
+              REPIN=""
+              comment_once "conflict with $BASE — the pin cannot be set up again by itself ($(tr '\n' ' ' < "$RUNNER_TEMP/repin-why" 2>/dev/null)), by hand"
+            fi
+            exit 0
+          fi
           # Every required workflow must have run and be green for exactly this head. If one still runs, this run ends;
           # its end triggers the next attempt.
           RUNS="$(gh api "repos/$REPO/actions/runs?head_sha=$HEAD_SHA&event=pull_request&per_page=100" -q '.workflow_runs')"
@@ -1728,7 +1804,7 @@ jobs:
   act:
     timeout-minutes: 10
     needs: decide
-    if: contains(fromJSON('["merge", "comment", "update", "hold", "wait", "close"]'), needs.decide.outputs.action)
+    if: contains(fromJSON('["merge", "comment", "update", "repin", "hold", "wait", "close"]'), needs.decide.outputs.action)
     runs-on: ${{ inputs.runner }}
     env:
       WITH_APP: ${{ secrets.AUTOMERGE_APP_KEY != '' && inputs.app_client_id != '' }}
@@ -1792,6 +1868,26 @@ jobs:
           PR: ${{ needs.decide.outputs.pr }}
         run: |
           gh pr update-branch "$PR" --repo "$REPO" --rebase
+
+      # A pin PR of the app that conflicts with the base: ONE commit on the base head with the files `decide` computed
+      # (only pin lines on the base's own files; the tree request comes ready from `decide`), the bot branch force-pushed to
+      # it — the state a rebuild of the source makes. Only while the branch still stands at the checked head (no push of a
+      # human in between). The push with the app token starts the PR CI again, and the next run merges it.
+      - name: Set a conflicting pin PR up again (app)
+        if: needs.decide.outputs.action == 'repin' && env.WITH_APP == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ needs.decide.outputs.branch }}
+          HEAD_SHA: ${{ needs.decide.outputs.sha }}
+          BASE_SHA: ${{ needs.decide.outputs.repin_base }}
+          TREE_BODY: ${{ needs.decide.outputs.repin }}
+        run: |
+          NOW="$(gh api "repos/$REPO/git/ref/heads/$BRANCH" -q '.object.sha')"
+          [ "$NOW" = "$HEAD_SHA" ] || { echo "branch $BRANCH moved, nothing changed"; exit 0; }
+          TREE="$(printf '%s' "$TREE_BODY" | gh api "repos/$REPO/git/trees" --input - -q '.sha')"
+          COMMIT="$(gh api "repos/$REPO/git/commits" -f message="pin set up again on the base" -f tree="$TREE" -f "parents[]=$BASE_SHA" -q '.sha')"
+          gh api "repos/$REPO/git/refs/heads/$BRANCH" -X PATCH -f sha="$COMMIT" -F force=true
 
       # A Dependabot branch: a merge commit of the base marked `[dependabot skip]`, never a rebase. A rebase rewrites
       # Dependabot's commit, and Dependabot then refuses every `@dependabot rebase` ("edited by someone other than

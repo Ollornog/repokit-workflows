@@ -38,7 +38,7 @@ class HelperCase(unittest.TestCase):
 class HelperBlockTest(HelperCase):
     def test_block_is_found_and_defines_the_functions(self):
         for name in ("valid_inputs", "red_action", "orphaned", "dependabot_gave_up", "stacked_below", "stacked_verdict",
-                     "pr_kind", "touches_image", "only_files", "only_pin_lines", "inventory_pins", "pin_tags", "tag_kind",
+                     "pr_kind", "touches_image", "only_files", "only_pin_lines", "repin_id", "repin_file", "inventory_pins", "pin_tags", "tag_kind",
                      "semver_break", "pin_source", "added_lines", "changelog_break", "attachment_source",
                      "attachment_expected", "attachments_ok", "docs_path", "only_docs", "is_translation", "language_free",
                      "is_german", "merge_way", "without_date", "wait_left", "first_sighting", "bumps_workflows_repo",
@@ -663,6 +663,62 @@ class OnlyFilesTest(HelperCase):
                             ("CHANGELOG.md\nDockerfile\n", 1), ("", 1), ("pyproject.toml.bak\n", 1)):
             r = self.bash("only_files pyproject.toml CHANGELOG.md", files)
             self.assertEqual(r.returncode, want, (files, r.stderr))
+
+
+class RepinFileTest(HelperCase):
+    """A conflicting pin PR is set up again: its pin lines replace the same lines of the base's file, nothing else."""
+    D1, D2, D3 = "1" * 64, "2" * 64, "3" * 64
+    IMG = "registry.example/org/widget"
+
+    def repin(self, patch: str, base: str) -> subprocess.CompletedProcess:
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "patch"), "w", encoding="utf-8") as fh:
+                fh.write(patch)
+            with open(os.path.join(td, "base"), "w", encoding="utf-8") as fh:
+                fh.write(base)
+            return self.bash('repin_file "$1/patch" "$1/base"', args=(td,))
+
+    def patch(self, old="v0.1.0", new="v0.2.0") -> str:
+        return (f"@@ -3,3 +3,3 @@ services:\n   app:\n-    image: {self.IMG}:{old}@sha256:{self.D1}\n"
+                f"+    image: {self.IMG}:{new}@sha256:{self.D2}\n     restart: always\n")
+
+    def test_the_pin_line_is_replaced_and_every_other_line_of_the_base_stays(self):
+        # The base moved: another service was added and the old pin line was bumped to a third state meanwhile.
+        base = (f"services:\n  app:\n    image: {self.IMG}:v0.1.5@sha256:{self.D3}\n    restart: always\n"
+                f"  other:\n    image: registry.example/org/other:v1.0.0@sha256:{self.D1}\n    ports: [1]\n")
+        out = self.repin(self.patch(), base)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout, base.replace(f"{self.IMG}:v0.1.5@sha256:{self.D3}", f"{self.IMG}:v0.2.0@sha256:{self.D2}"))
+        # A file without a final newline keeps it that way.
+        out = self.repin(self.patch(), base.rstrip("\n"))
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertFalse(out.stdout.endswith("\n"))
+        self.assertTrue(out.stdout.endswith("ports: [1]"))
+        # An inventory pin line (`key: <40 hex>`) is set up the same way.
+        inv = "@@ -1,2 +1,2 @@\n-widget_commit: " + "a" * 40 + "\n+widget_commit: " + "b" * 40 + "\n"
+        out = self.repin(inv, "x: 1\nwidget_commit: " + "c" * 40 + "\n")
+        self.assertEqual((out.returncode, out.stdout), (0, "x: 1\nwidget_commit: " + "b" * 40 + "\n"), out.stderr)
+
+    def test_everything_else_stays_by_hand(self):
+        base = f"services:\n  app:\n    image: {self.IMG}:v0.1.5@sha256:{self.D3}\n"
+        red = {
+            "another line in the patch": self.patch() + "+    privileged: true\n",
+            "only added": f"@@ -1 +1,2 @@\n+    image: {self.IMG}:v0.2.0@sha256:{self.D2}\n",
+            "only removed": f"@@ -1 +1,2 @@\n-    image: {self.IMG}:v0.1.0@sha256:{self.D1}\n",
+            "another image removed than added": self.patch().replace(f"+    image: {self.IMG}", "+    image: registry.example/org/x"),
+            "no digest": self.patch().replace(f"@sha256:{self.D2}", ""),
+            "empty": "",
+        }
+        for name, patch in red.items():
+            out = self.repin(patch, base)
+            self.assertEqual(out.returncode, 1, name)
+            self.assertEqual(out.stdout, "", f"{name}: nothing on stdout when it fails")
+            self.assertNotEqual(out.stderr, "", name)
+        # The base has no line of that image any more (another file, another state): by hand.
+        out = self.repin(self.patch(), "services:\n  app:\n    image: registry.example/org/other:v1@sha256:" + self.D1 + "\n")
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("no line of the base", out.stderr)
+        self.assertEqual(self.repin(self.patch(), "").returncode, 1)
 
 
 class OnlyPinLinesTest(HelperCase):

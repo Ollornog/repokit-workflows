@@ -7,6 +7,17 @@ secrets or permissions a caller has to pass.
 
 ## [Unreleased]
 
+## [1.6.1] - 2026-12-30
+
+### Fixed
+
+- `auto-merge.yml`: a pin PR of the app that conflicts with the base no longer lies until someone notices (a fleet
+  repository's pin PR sat days in conflict). With the app, `decide` re-applies the PR's pin lines to the files as the base
+  has them now and the new `repin` action of `act` writes one commit on the base head and force-pushes the bot branch
+  `pin/…` to it, only while the branch still stands at the checked head. A PR that carries more than modified pin-line
+  files, whose image the base lost or whose pins the base already carries gets one comment and stays by hand. No new
+  input, secret or permission (the app token already holds contents: write).
+
 ## [1.6.0] - 2026-12-30
 
 ### Added
