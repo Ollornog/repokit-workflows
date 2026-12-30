@@ -12,6 +12,10 @@ Was [`auto-merge.yml`](../.github/workflows/auto-merge.yml) selbst mergt, was es
 - Wenn ein PR den Entwurf verlässt (`pull_request` ready_for_review): Sein Kopf wird sofort geprüft.
 - Alle sechs Stunden (`schedule`): je offenem PR ein Lauf per `workflow_dispatch`, damit ein PR neu geprüft wird, wenn
   sich nur die Welt geändert hat (der Standardzweig wurde grün, ein Check kam spät, die Zehn-Minuten-Frist lief ab).
+- Optionales Netz (seit 1.6.0): eine zweite `schedule`-Zeile `"11 3,9,15,21 * * *"` im Wrapper, drei Stunden versetzt
+  zur ersten. Sie tut dasselbe wie der Sechs-Stunden-Lauf (und nie den wöchentlichen Neubau); fällt einer der beiden bei
+  GitHub aus oder kommt spät, wartet ein PR höchstens etwa drei Stunden auf die nächste Prüfung. Ein Wrapper ohne die
+  zweite Zeile verhält sich wie bisher.
 - Nach einem abgelehnten Merge (`act`): GitHub hat den Squash abgelehnt, obwohl `decide` den PR mergebar sah, meist
   weil in derselben Minute ein anderer PR gemergt wurde (mit Branch-Protection, die einen aktuellen Zweig verlangt,
   liegt der PR dann zurück: „N of N required status checks are expected“). Danach startet nichts mehr einen Lauf für

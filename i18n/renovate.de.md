@@ -29,6 +29,14 @@ Workflows: Eine bewegliche Referenz änderte das Verhalten aller Repos auf einma
 App-Token ist auf das Repo selbst begrenzt, ein privates Preset ließe sich von dort nicht lesen). Eigene Werte im Repo
 gelten vor denen der Basis.
 
+### Befehle nach dem Update (seit 1.6.0)
+
+Die optionale Eingabe `allowed_post_upgrade_commands` ist ein JSON-Array regulärer Ausdrücke; jeder muss eine ganze
+Befehlszeile treffen, die ein `postUpgradeTasks`-Eintrag der `renovate.json` des Repos ausführen darf (Renovates
+`allowedPostUpgradeCommands`). Leer (Vorgabe): kein Befehl erlaubt. Der Workflow prüft, dass der Wert ein JSON-Array aus
+Zeichenketten ist, und reicht ihn dem Container per Namen weiter (`RENOVATE_ALLOWED_POST_UPGRADE_COMMANDS`), nie auf der
+Kommandozeile. Die Muster so eng halten wie den einen Befehl: er läuft mit dem Code des Repos und der Renovate-Umgebung.
+
 ## Abnahme der Renovate-Version
 
 Der CI-Job `renovate-pin` startet das gepinnte Abbild und lässt `renovate-config-validator --strict` von Renovate selbst

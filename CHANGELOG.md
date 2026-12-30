@@ -7,6 +7,20 @@ secrets or permissions a caller has to pass.
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-30
+
+### Added
+
+- `renovate.yml`: optional input `allowed_post_upgrade_commands` (JSON array of regular expressions, default empty:
+  none). It becomes `RENOVATE_ALLOWED_POST_UPGRADE_COMMANDS` of the Renovate container, passed by name after a check that
+  it is a JSON array of strings. A caller that needs a post-upgrade task (for example a checksum written after a source
+  archive bump) can now use the shared workflow instead of its own `docker run`. The Renovate pin itself is raised by
+  Dependabot in `renovate.Dockerfile` (45.44.5 here).
+- `auto-merge.yml`: a second `schedule` line `"11 3,9,15,21 * * *"` in the wrapper counts as the six-hour run (heads of
+  open PRs are dispatched) and not as a weekly rebuild. It is a net for a six-hour run that GitHub skips or delays
+  (TinySesam: 09:55, 04:53, 22:13 on 12-13). The wrapper written by repokit gets the line with the next kit update; a
+  wrapper without it behaves as before. No new input, secret or permission.
+
 ## [1.5.1] - 2026-12-29
 
 ### Fixed

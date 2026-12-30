@@ -2,7 +2,8 @@
 #
 # Called from a thin wrapper in each repository (`.github/workflows/dependabot-auto-merge.yml`, written by repokit).
 # The wrapper keeps what cannot be passed in: the triggers (`workflow_run` of the required workflows, `pull_request`
-# ready_for_review, the six-hour schedule "41 */6 * * *", an optional weekly rebuild schedule, `workflow_dispatch`),
+# ready_for_review, the six-hour schedule "41 */6 * * *", the optional second one of the same kind "11 3,9,15,21 * * *"
+# (a net for a six-hour run that GitHub skips), an optional weekly rebuild schedule, `workflow_dispatch`),
 # the `permissions` and the `concurrency` group. Everything else is decided here. The rules are described in
 # docs/auto-merge.md; the shell helpers between the `>>> helpers` and `<<< helpers` marks are tested in
 # tests/test_helpers.py.
@@ -118,7 +119,9 @@ permissions: {}
 jobs:
   collect:
     # Scheduled run only: the heads of the open Dependabot, app and docs PRs of this repository. Read only.
-    if: github.event_name == 'schedule' && github.event.schedule == '41 */6 * * *'
+    if: >
+      github.event_name == 'schedule' &&
+      (github.event.schedule == '41 */6 * * *' || github.event.schedule == '11 3,9,15,21 * * *')
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 5
     permissions:
@@ -2054,7 +2057,8 @@ jobs:
     # this repository at the pinned commit. No checkout action, it clones.
     if: >
       inputs.weekly_rebuild != 'off' && (
-      (github.event_name == 'schedule' && github.event.schedule != '41 */6 * * *') ||
+      (github.event_name == 'schedule' && github.event.schedule != '41 */6 * * *' &&
+      github.event.schedule != '11 3,9,15,21 * * *') ||
       (github.event_name == 'workflow_dispatch' && inputs.rebuild))
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 30

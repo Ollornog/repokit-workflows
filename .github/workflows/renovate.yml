@@ -27,6 +27,10 @@ on:
         description: "Client id of the GitHub App that opens the pull requests (the caller passes its variable)"
         type: string
         required: true
+      allowed_post_upgrade_commands:
+        description: 'Commands Renovate may run after an update (postUpgradeTasks), as a JSON array of regular expressions that each match a whole command line, e.g. ["^sh scripts/sum\\.sh path/Dockerfile$"]; empty: none allowed'
+        type: string
+        default: ""
     secrets:
       AUTOMERGE_APP_KEY:
         description: "Private key of the GitHub App"
@@ -73,13 +77,25 @@ jobs:
           RENOVATE_IMAGE: ${{ steps.image.outputs.image }}
           RENOVATE_TOKEN: ${{ steps.app.outputs.token }}
           RENOVATE_REPOSITORIES: ${{ github.repository }}
+          ALLOWED_COMMANDS: ${{ inputs.allowed_post_upgrade_commands }}
         # The token goes into the container by name (-e RENOVATE_TOKEN), never as a value on the command line.
         # RENOVATE_DOCKER_MAX_PAGES=10: Docker Hub answers anonymous tag pages only up to 1000 results; beyond that
         # Renovate drops all Hub data, no release has a date, and with minimumReleaseAge every golang update stays
         # pending (measured 2026-11-23). The newest 1000 carry the dates.
+        # allowed_post_upgrade_commands: only a JSON array of strings is passed on, by name like the token; nothing from the
+        # input is ever written into the command line. Empty: Renovate runs no post-upgrade command.
         run: |
+          set -euo pipefail
+          extra=()
+          if [ -n "$ALLOWED_COMMANDS" ]; then
+            jq -e 'type == "array" and all(type == "string")' <<<"$ALLOWED_COMMANDS" >/dev/null \
+              || { echo "allowed_post_upgrade_commands is not a JSON array of strings" >&2; exit 1; }
+            export RENOVATE_ALLOWED_POST_UPGRADE_COMMANDS="$ALLOWED_COMMANDS"
+            extra=(-e RENOVATE_ALLOWED_POST_UPGRADE_COMMANDS)
+          fi
           docker run --rm \
             -e RENOVATE_TOKEN -e RENOVATE_REPOSITORIES \
+            "${extra[@]}" \
             -e RENOVATE_PLATFORM=github \
             -e RENOVATE_ONBOARDING=false \
             -e RENOVATE_REQUIRE_CONFIG=required \

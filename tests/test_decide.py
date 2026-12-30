@@ -1974,7 +1974,8 @@ class StepShapeTest(unittest.TestCase):
         self.assertIn('gh workflow run "$FILE" --repo "$REPO" --ref "$GITHUB_REF_NAME" -f head_sha="$SHA"', TEXT)
         self.assertIn("sha: ${{ fromJSON(needs.collect.outputs.heads) }}", TEXT)
         self.assertIn("if: needs.collect.outputs.heads != '' && needs.collect.outputs.heads != '[]'", TEXT)
-        self.assertIn("if: github.event_name == 'schedule' && github.event.schedule == '41 */6 * * *'", TEXT)
+        self.assertIn("github.event_name == 'schedule' &&\n      (github.event.schedule == '41 */6 * * *' || "
+                      "github.event.schedule == '11 3,9,15,21 * * *')", TEXT)
 
     def test_shellcheck_over_every_step(self):
         self.assertIsNotNone(shutil.which("shellcheck"), "shellcheck is missing -- the CI needs it")

@@ -12,6 +12,9 @@ What [`auto-merge.yml`](../.github/workflows/auto-merge.yml) merges, what it lea
 - When a PR leaves the draft state (`pull_request` ready_for_review): its head is checked at once.
 - Every six hours (`schedule`): one `workflow_dispatch` run per open PR, so that a PR is checked again when only the
   world changed (the default branch turned green, a late check reported, the ten-minute deadline ran out).
+- Optional net (since 1.6.0): a second `schedule` line `"11 3,9,15,21 * * *"` in the wrapper, three hours off the first.
+  It does the same as the six-hour run (and never the weekly rebuild), so a PR waits at most about three hours for a
+  re-check when GitHub skips or delays one of the two. A wrapper without the second line behaves as before.
 - After a refused merge (`act`): GitHub refused the squash although `decide` saw the PR mergeable, mostly because
   another PR merged in the same minute (with branch protection that asks for an up-to-date branch the PR is then
   behind: "N of N required status checks are expected"). Nothing else starts a run for that head any more, and the

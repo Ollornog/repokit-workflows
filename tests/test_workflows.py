@@ -141,6 +141,13 @@ class CallerContractTest(unittest.TestCase):
         self.assertIn("github.event.schedule == '41 */6 * * *'", t)
         self.assertIn("github.event.schedule != '41 */6 * * *'", t)
 
+    def test_the_net_schedule_counts_as_six_hour_run_not_as_weekly_rebuild(self):
+        # A second cron in the wrapper (offset by three hours) is a net for a run that GitHub skips: it lists the heads like
+        # the first one and must not start the weekly rebuild check.
+        t = text("auto-merge.yml")
+        self.assertIn("github.event.schedule == '11 3,9,15,21 * * *'", t)
+        self.assertIn("github.event.schedule != '11 3,9,15,21 * * *'", t)
+
     def test_secret_is_declared_and_optional(self):
         t = text("auto-merge.yml")
         self.assertRegex(t, r"secrets:\n      AUTOMERGE_APP_KEY:\n        description: [^\n]+\n        required: false")

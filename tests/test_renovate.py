@@ -75,7 +75,7 @@ class WorkflowTest(unittest.TestCase):
 
     def test_runner_and_app_come_from_the_caller(self):
         self.assertRegex(self.JOB, r"(?m)^    runs-on: \$\{\{ inputs\.runner \}\}$")
-        self.assertEqual(tw.inputs_declared(self.T), ["runner", "app_client_id"])
+        self.assertEqual(tw.inputs_declared(self.T), ["runner", "app_client_id", "allowed_post_upgrade_commands"])
         for inp in tw.inputs_declared(self.T):
             self.assertRegex(self.T, rf"inputs\.{inp}\b")
         self.assertRegex(self.T, r"secrets:\n      AUTOMERGE_APP_KEY:\n        description: [^\n]+\n        required: true")
@@ -102,6 +102,17 @@ class WorkflowTest(unittest.TestCase):
         for needle in ("RENOVATE_PLATFORM=github", "RENOVATE_ONBOARDING=false", "RENOVATE_REQUIRE_CONFIG=required",
                        "RENOVATE_PLATFORM_COMMIT=enabled", "RENOVATE_DOCKER_MAX_PAGES=10"):
             self.assertIn(needle, docker)
+
+    def test_allowed_post_upgrade_commands_pass_by_name_after_a_json_check(self):
+        run = tw.run_blocks(self.JOB)[1]
+        self.assertIn("ALLOWED_COMMANDS: ${{ inputs.allowed_post_upgrade_commands }}", self.T)
+        self.assertIn("jq -e 'type == \"array\" and all(type == \"string\")'", run)
+        self.assertIn('export RENOVATE_ALLOWED_POST_UPGRADE_COMMANDS="$ALLOWED_COMMANDS"', run)
+        # by name (the value never stands on the command line), and only when the input is set
+        self.assertIn("extra=(-e RENOVATE_ALLOWED_POST_UPGRADE_COMMANDS)", run)
+        self.assertIn('"${extra[@]}"', run)
+        self.assertNotRegex(run, r"-e \"?'?RENOVATE_ALLOWED_POST_UPGRADE_COMMANDS=")
+        self.assertRegex(self.T, r'allowed_post_upgrade_commands:\n        description: [^\n]+\n        type: string\n        default: ""')
 
     def test_the_app_token_has_the_rights_renovate_needs_and_no_more(self):
         rights = re.findall(r"permission-([a-z-]+): (read|write)", self.T)

@@ -46,6 +46,7 @@ jobs:
     with:
       runner: ubuntu-latest           # self-hosted in a private repository; it needs a Docker daemon
       app_client_id: ${{ vars.AUTOMERGE_APP_CLIENT_ID }}
+      # allowed_post_upgrade_commands: '["^sh scripts/sum\\.sh path/Dockerfile$"]'   # optional, see below
     secrets:
       AUTOMERGE_APP_KEY: ${{ secrets.AUTOMERGE_APP_KEY }}
 ```
@@ -62,6 +63,15 @@ The repository's `.github/renovate.json` extends the preset and adds its own man
 Pin the tag of the preset like the SHA of the workflow: a moving reference would change the behaviour of every
 repository at once. The preset must be public (the app token is limited to the repository itself, and a private preset
 cannot be read from there). Own values in the repository win over the preset.
+
+### Post-upgrade commands (since 1.6.0)
+
+The optional input `allowed_post_upgrade_commands` is a JSON array of regular expressions; each must match a whole command
+line that a `postUpgradeTasks` entry of the repository's `renovate.json` may run (Renovate's
+`allowedPostUpgradeCommands`). Empty (the default): no command is allowed. The workflow checks that the value is a JSON
+array of strings and hands it to the container by name (`RENOVATE_ALLOWED_POST_UPGRADE_COMMANDS`), never on the command
+line. Keep the patterns as narrow as the one command: the command runs with the repository's code and the Renovate
+environment.
 
 ## Acceptance of the Renovate version
 
