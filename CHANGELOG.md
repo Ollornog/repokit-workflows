@@ -7,6 +7,8 @@ secrets or permissions a caller has to pass.
 
 ## [Unreleased]
 
+## [1.6.2] - 2027-01-01
+
 ### Fixed
 
 - `auto-merge.yml`: the waiting period of a Docker PR without a registry date no longer restarts at every catch-up. It
