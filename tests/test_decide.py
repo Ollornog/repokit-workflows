@@ -1549,7 +1549,7 @@ def ago(days: float) -> str:
 
 def waiting_run(*, eco="docker", patch=None, seen_days_ago=1.0, cooldown=3,
                 auto="github_actions go_modules docker", seen=None, predecessors=(), file="Dockerfile", hub_file=False,
-                repo="O/app", calls=False) -> dict:
+                repo="O/app", calls=False, after=()) -> dict:
     """Dependabot PR #38 with a docker image of a registry without a date. predecessors: earlier Dependabot PRs for the
     search, each a dict with nr, days_ago (newest commit), patch (None: its files are an API error), optional branch,
     files, date; predecessors=None: the search is an API error."""
@@ -1577,6 +1577,9 @@ def waiting_run(*, eco="docker", patch=None, seen_days_ago=1.0, cooldown=3,
         entry["cooldown"] = {"default-days": cooldown}
     commits = [{"author": {"login": "dependabot[bot]"}, "commit": {"message": "deps: bump base/static\n",
                                                                      "committer": {"date": seen}}}]
+    commits += list(after)
+    if after:       # the catch-up's second parent must be on the base
+        fixtures[f"repos/{repo}/compare/{BASE_SHA}...main"] = {"status": "ahead"}
     return run_check(author="dependabot[bot]", branch=branch, repo=repo, pr=38, private=False, assoc="NONE", files=files,
                      commits=commits, fixtures=fixtures, yq={"updates": [entry]},
                      dby=f"version: 2\nupdates:\n  - package-ecosystem: {eco.replace('_', '-')}\n    directory: /\n",
@@ -1598,6 +1601,27 @@ class WaitingPeriodTest(CheckCase):
         out = waiting_run(seen_days_ago=3.5)
         self.assertAction(out, "merge")
         self.assertIn("waiting period over", out["log"])
+
+    def test_the_apps_catch_up_does_not_restart_the_wait(self):
+        """A PR that waited three days is far behind the base; the app's catch-up merge becomes its newest commit. The
+        wait counts from Dependabot's own commit, or the PR would wait forever."""
+        def catch(days_ago):
+            return catch_up(commit={"message": "Merge main into dependabot/docker/x [dependabot skip]",
+                                    "committer": {"date": ago(days_ago)}})
+        out = waiting_run(seen_days_ago=3.5, after=[catch(0.1)])
+        self.assertAction(out, "merge")
+        self.assertIn("waiting period over", out["log"])
+        # Several catch-ups in a row: still Dependabot's commit counts.
+        self.assertAction(waiting_run(seen_days_ago=7, after=[catch(4), catch(1)]), "merge")
+        # Still young: waits, and counts from Dependabot's commit, not the catch-up.
+        out = waiting_run(seen_days_ago=1, after=[catch(0.1)])
+        self.assertAction(out, "wait")
+
+    def test_a_dependabot_rebase_after_a_catch_up_restarts_the_wait(self):
+        old = {"author": {"login": "dependabot[bot]"}, "commit": {"message": "deps: bump base/static\n",
+                                                                   "committer": {"date": ago(0.5)}}}
+        catch = catch_up(commit={"message": "Merge main into x [dependabot skip]", "committer": {"date": ago(3)}})
+        self.assertAction(waiting_run(seen_days_ago=6, after=[catch, old]), "wait")
 
     def test_cooldown_from_the_dependabot_yml(self):
         self.assertAction(waiting_run(seen_days_ago=4, cooldown=7), "wait")

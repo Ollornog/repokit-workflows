@@ -1583,7 +1583,10 @@ jobs:
                 DAYS="$(yq -o=json '.' <<<"$DBY" | jq -r --arg e "${ECO//_/-}" \
                   '[.updates[]? | select(."package-ecosystem" == $e) | .cooldown."default-days" // empty] | max // 3')"
               fi
-              SEEN="$(jq -r 'last.commit.committer.date // ""' <<<"$COMMITS")"
+              # The app's catch-up merge (CATCH_UP, above) is no sighting: it only brings the base in, and counting it
+              # would restart the wait at every catch-up (a PR that waits three days is that far behind the base).
+              SEEN="$(jq -r --arg app "$APP_LOGIN" "[.[] | select(($CATCH_UP) | not)] | last | .commit.committer.date // \"\"" \
+                <<<"$COMMITS")"
               NOW="$(date -u +%s)"
               if ! LEFT="$(wait_left "$SEEN" "$DAYS" "$NOW")"; then
                 comment_once "waiting period not checkable: $UNDATED has no registry date, and the first sighting (\"$SEEN\") or the cooldown (\"$DAYS\") is not readable"

@@ -7,6 +7,14 @@ secrets or permissions a caller has to pass.
 
 ## [Unreleased]
 
+### Fixed
+
+- `auto-merge.yml`: the waiting period of a Docker PR without a registry date no longer restarts at every catch-up. It
+  was counted from the newest commit of the PR; a PR that waits three days is far behind the base, so the app's catch-up
+  merge became the newest commit and the wait began again, for ever. It now counts from the newest commit that is not the
+  app's catch-up (the same `CATCH_UP` filter as the foreign-commit check); a Dependabot rebase still restarts it. No new
+  input, secret or permission.
+
 ## [1.6.1] - 2026-12-30
 
 ### Fixed
